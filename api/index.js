@@ -6975,6 +6975,11 @@ async function handleAccountDeleteCascade(req, res) {
         await deleteQueryBatch(db, db.collection('user_widgets').where('owner', '==', email));
         await deleteQueryBatch(db, db.collection('human_requests').where('ownerEmail', '==', email));
 
+        // Inbox: tickets, team presence heartbeats and the auto-ticket rule
+        await deleteQueryBatch(db, db.collection('inbox_tickets').where('owner', '==', email));
+        await deleteQueryBatch(db, db.collection('human_presence').where('owner', '==', email));
+        await db.collection('inbox_settings').doc(String(email).replace(/[\/\s]/g, '_')).delete().catch(() => {});
+
         const userSnap = await db.collection('users').doc(email).get();
         const companyUsername = userSnap.data()?.companyUsername;
         if (companyUsername) {
