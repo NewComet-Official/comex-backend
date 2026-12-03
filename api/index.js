@@ -3337,9 +3337,9 @@ async function teardownMetaAssets(db, ownerEmail) {
 
 // GET /api/oauth/meta?email=…&origin=…&ticket=…
 async function handleMetaOAuth(req, res) {
-    // Meta (WhatsApp / Instagram / Messenger) is currently in development. Set META_ENABLED=true to allow connecting.
-    if (process.env.META_ENABLED !== 'true')
-        return res.status(503).send('Meta (WhatsApp, Instagram & Messenger) is currently in development and is not available yet.');
+    // Meta connect is enabled by default. Set META_ENABLED=false on Vercel to switch it off.
+    if (process.env.META_ENABLED === 'false')
+        return res.status(503).send('Meta (WhatsApp, Instagram & Messenger) is temporarily unavailable.');
     const { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
     if (!(await requireOAuthStarter(req, res, email))) return;
