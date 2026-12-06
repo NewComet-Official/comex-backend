@@ -1028,7 +1028,7 @@
         head.appendChild(mk('div', 'cc-cal-title', cal.eventName ? String(cal.eventName) : 'Select a date & time'));
         const sub = mk('div', 'cc-cal-sub');
         sub.innerHTML = svg('<circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 14"></polyline>');
-        sub.appendChild(mk('span', '', `${cal.durationMinutes || 30} min · Select a date & time`));
+        sub.appendChild(mk('span', '', cal.durationMinutes ? `${cal.durationMinutes} min · Select a date & time` : 'Choose a day, then a time'));
         head.appendChild(sub);
         root.appendChild(head);
 
@@ -1138,6 +1138,52 @@
 
         renderDates();
         return root;
+    }
+
+    // Fallback for a backend that has not been updated yet: it answers with a markdown list of Calendly links
+    // ("- **Mon, Dec 7:** [4:30 AM](https://calendly.com/…/2026-12-07T09:30:00Z) · …"). Turn that list into calendar data.
+    function extractCalendarFromReply(reply) {
+        try {
+            const text = String(reply || '');
+            const head = text.search(/\*{0,2}Available times\s*\(([^)]+)\)/i);
+            if (head < 0) return null;
+            const tz = (text.slice(head).match(/Available times\s*\(([^)]+)\)/i) || [])[1] || '';
+            const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+            const linkRe = /\[([^\]\n]{1,20})\]\((https:\/\/[^)\s]+)\)/g;
+            const days = [];
+            for (const line of text.slice(head).split('\n')) {
+                const m = line.match(/^\s*[-*]\s*\*{0,2}\s*([A-Za-z]{3,9},?\s+[A-Za-z]{3,9}\.?\s+\d{1,2})\s*:\s*\*{0,2}\s*(.+)$/);
+                if (!m) continue;
+                const label = m[1].replace(/\s+/g, ' ').trim();
+                const md = label.match(/([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})$/);
+                if (!md || MONTHS[md[1].toLowerCase()] === undefined) continue;
+                const slots = [];
+                let lm, ref = null;
+                linkRe.lastIndex = 0;
+                while ((lm = linkRe.exec(m[2]))) {
+                    slots.push({ time: lm[1].trim(), url: lm[2] });
+                    const iso = lm[2].match(/(\d{4})-(\d{2})-(\d{2})T/);
+                    if (iso && !ref) ref = Date.UTC(+iso[1], +iso[2] - 1, +iso[3]);
+                }
+                if (!slots.length || ref === null) continue;
+                const mon = MONTHS[md[1].toLowerCase()], dom = +md[2];
+                let ts = null;
+                for (const y of [new Date(ref).getUTCFullYear() - 1, new Date(ref).getUTCFullYear(), new Date(ref).getUTCFullYear() + 1]) {
+                    const t = Date.UTC(y, mon, dom);
+                    if (Math.abs(t - ref) <= 2 * 86400000) { ts = t; break; }
+                }
+                if (ts === null) continue;
+                const dt = new Date(ts);
+                const date = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+                const prev = days.find(d => d.date === date);
+                if (prev) prev.slots.push(...slots); else days.push({ date, label, slots });
+            }
+            if (!days.length) return null;
+            days.sort((a, b) => (a.date < b.date ? -1 : 1));
+            const fullM = text.match(/\[Open the full calendar\]\((https:\/\/[^)\s]+)\)/i);
+            const intro = text.slice(0, head).replace(/\n{3,}/g, '\n\n').trim();
+            return { text: intro || 'Here are the open times. Pick a date and time.', cal: { tz, eventName: '', durationMinutes: 0, fullCalendarUrl: fullM ? fullM[1] : null, days } };
+        } catch (e) { return null; }
     }
 
     function appendMsg(text, isUser, opts) {
@@ -1708,7 +1754,8 @@
                 if (p && caption) p.textContent = caption;
             });
             const data = res.data || {};
-            const reply = data.answer || data.reply || "Sorry, I couldn't process that.";
+            let reply = data.answer || data.reply || "Sorry, I couldn't process that.";
+            if (!data.calendar) { const fx = extractCalendarFromReply(reply); if (fx) { reply = fx.text; data.calendar = fx.cal; } }
             bubbleEl.innerHTML = parseMarkdown(reply);
             const oldCal = container.querySelector('.cc-cal'); if (oldCal) oldCal.remove();
             if (data.calendar) { const calEl = buildCalendar(data.calendar); if (calEl) bubbleEl.insertAdjacentElement('afterend', calEl); }
@@ -1942,7 +1989,8 @@
                 return;
             }
 
-            const reply = data.answer || data.reply || "Sorry, I couldn't process that.";
+            let reply = data.answer || data.reply || "Sorry, I couldn't process that.";
+            if (!data.calendar) { const fx = extractCalendarFromReply(reply); if (fx) { reply = fx.text; data.calendar = fx.cal; } }
             const matchedWidget = resolveWidgetMatch(reply, data, text);
             if (matchedWidget) {
                 if (matchedWidget.contextText) {
