@@ -10481,8 +10481,7 @@ async function handleOAuthTicket(req, res) {
 // Booking uses the Scheduling API (POST /invitees), which requires a paid Calendly plan.
 const CALENDLY_API  = 'https://api.calendly.com';
 const CALENDLY_AUTH = 'https://auth.calendly.com';
-// availability:read is required by GET /event_type_available_times (live slots).
-const CALENDLY_DEFAULT_SCOPES = 'users:read event_types:read availability:read scheduled_events:write';
+const CALENDLY_DEFAULT_SCOPES = 'users:read event_types:read scheduled_events:write';
 
 function calendlyRedirectUri(req) {
     return process.env.CALENDLY_REDIRECT_URI || `https://${req.headers.host}/api/oauth/calendly/callback`;
@@ -10649,7 +10648,7 @@ async function handleCalendlyStatus(req, res) {
                 eventTypeName:   a.eventTypeName || null,
                 eventTypeUri:    a.eventTypeUri || null,
                 needsEventType:  !a.eventTypeUri,
-                needsReconnect:  !/availability:read/.test(String(a.scope || '')),
+                needsReconnect:  !!a.slotsPermissionError,
                 durationMinutes: a.durationMinutes || null,
                 schedulingUrl:   a.schedulingUrl || null,
                 timezone:        a.timezone || null,
@@ -12862,7 +12861,7 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
 //   • Calendly connects even when the account has no event type yet.
 //   • The owner picks the event type per account (GET/POST /api/integrations/calendly-event-type[s]).
 //   • Times are shown in the customer's browser time zone (request body "timezone"), falling back to the account's.
-//   • Needs the OAuth scope availability:read (accounts connected earlier must reconnect once).
+//   • If Calendly answers 403 (missing scope), the dashboard shows a reconnect notice for that account.
 // ════════════════════════════════════════════════════════════════════════════
 const CALENDLY_SLOT_WINDOW_DAYS  = 28;     // Calendly allows up to 31 days per request
 const CALENDLY_MAX_SLOT_DAYS     = 8;
@@ -12902,9 +12901,20 @@ async function getCalendlySlots(db, ownerEmail, account) {
     const token = await refreshCalendlyToken(account, ownerEmail, db);
     const from = new Date(Date.now() + 5 * 60 * 1000); // must be in the future
     const to   = new Date(Date.now() + CALENDLY_SLOT_WINDOW_DAYS * 24 * 60 * 60 * 1000);
-    const data = await calendlyApi(token, '/event_type_available_times', {
-        params: { event_type: account.eventTypeUri, start_time: calIso(from), end_time: calIso(to) },
-    });
+    let data;
+    try {
+        data = await calendlyApi(token, '/event_type_available_times', {
+            params: { event_type: account.eventTypeUri, start_time: calIso(from), end_time: calIso(to) },
+        });
+    } catch (e) {
+        if (e.status === 403 && !account.slotsPermissionError) {
+            setUserSecrets(db, ownerEmail, { integrations: { calendlyAccounts: { [account.accountId]: { slotsPermissionError: true } } } }).catch(() => {});
+        }
+        throw e;
+    }
+    if (account.slotsPermissionError) {
+        setUserSecrets(db, ownerEmail, { integrations: { calendlyAccounts: { [account.accountId]: { slotsPermissionError: false } } } }).catch(() => {});
+    }
     const slots = (data?.collection || [])
         .filter(s => s.status === 'available' && s.start_time && s.scheduling_url)
         .map(s => ({ start: new Date(s.start_time), url: String(s.scheduling_url) }))
