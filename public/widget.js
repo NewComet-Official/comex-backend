@@ -380,6 +380,32 @@
         .cc-cal-slot:hover { background: ${themeColor}; border-color: ${themeColor}; color: #fff; transform: translateY(-1px); }
         .cc-cal-slot.cc-chosen { background: ${themeColor}; border-color: ${themeColor}; color: #fff; }
         .cc-cal-note { min-height: 16px; padding: 0 15px; font-size: 11.5px; font-weight: 700; color: ${themeColor}; }
+        button.cc-cal-slot { width: 100%; font: inherit; font-weight: 800; font-size: 13px; cursor: pointer; }
+        .cc-cal-sum { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin: 2px 0 10px; border-radius: 12px; background: ${themeColor}14; }
+        .cc-cal-sum svg { width: 20px; height: 20px; flex-shrink: 0; stroke: ${themeColor}; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+        .cc-cal-sum b { display: block; font-size: 13px; font-weight: 800; }
+        .cc-cal-sum span { display: block; font-size: 11.5px; color: #64748b; font-weight: 600; margin-top: 1px; }
+        .cc-cal input.cc-cal-in { display: block; width: 100%; box-sizing: border-box; margin: 0 0 8px; padding: 10px 12px; border: 1.5px solid #e2e8f0; border-radius: 10px; font: inherit; font-size: 13px; font-weight: 600; color: #0f172a; background: #f8fafc; outline: none; transition: border-color .15s, box-shadow .15s, background .15s; }
+        .cc-cal input.cc-cal-in:focus { border-color: ${themeColor}; background: #fff; box-shadow: 0 0 0 3px ${themeColor}14; }
+        .cc-cal input.cc-cal-in:disabled { opacity: .6; }
+        .cc-cal-err { min-height: 0; font-size: 11.5px; font-weight: 700; color: #dc2626; line-height: 1.4; margin: 0 2px 6px; }
+        .cc-cal-err:empty { display: none; }
+        .cc-cal-err a { color: ${themeColor}; text-decoration: underline; }
+        .cc-cal-confirm { display: block; width: 100%; padding: 11px 12px; border: none; border-radius: 10px; background: ${themeColor}; color: #fff; font: inherit; font-size: 13px; font-weight: 800; cursor: pointer; transition: transform .15s, opacity .15s, box-shadow .15s; box-shadow: 0 6px 14px -6px ${themeColor}; }
+        .cc-cal-confirm:hover:not(:disabled) { transform: translateY(-1px); }
+        .cc-cal-confirm:disabled { opacity: .65; cursor: default; }
+        .cc-cal-done { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 10px 6px 6px; }
+        .cc-cal-tick { width: 46px; height: 46px; border-radius: 50%; background: #dcfce7; display: flex; align-items: center; justify-content: center; animation: ccCalPop .45s cubic-bezier(0.16,1,0.3,1) both; }
+        .cc-cal-tick svg { width: 24px; height: 24px; stroke: #16a34a; fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+        .cc-cal-done-title { font-weight: 800; font-size: 15px; margin-top: 10px; }
+        .cc-cal-done-lines { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; font-size: 13px; }
+        .cc-cal-done-lines b { font-weight: 800; }
+        .cc-cal-dim { color: #64748b; font-size: 11.5px; font-weight: 600; }
+        .cc-cal-done-mail { margin-top: 10px; font-size: 11.5px; color: #475569; font-weight: 600; line-height: 1.45; }
+        .cc-cal-done-links { display: flex; gap: 14px; margin-top: 10px; font-size: 12px; font-weight: 800; }
+        .cc-cal-done-links a { color: ${themeColor}; text-decoration: none; }
+        .cc-cal-done-links a:hover { text-decoration: underline; }
+        @keyframes ccCalPop { from { transform: scale(.4); opacity: 0; } to { transform: scale(1); opacity: 1; } }
         .cc-cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 15px 12px; font-size: 11px; color: #64748b; font-weight: 600; border-top: 1px solid #f1f5f9; margin-top: 6px; }
         .cc-cal-tz { display: flex; align-items: center; gap: 5px; min-width: 0; }
         .cc-cal-tz span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -995,19 +1021,24 @@
     };
 
     // ── Interactive booking calendar ─────────────────────────────────────────
-    // The backend sends { tz, eventName, durationMinutes, fullCalendarUrl, days:[{date,label,slots:[{time,url}]}] }.
-    // Step 1: month grid (days with open times are highlighted). Step 2: the times of the chosen day.
-    // Picking a time opens Calendly's own booking page for that time in a new tab.
-    function buildCalendar(cal) {
+    // The backend sends { tz, eventName, durationMinutes, fullCalendarUrl, inChat, days:[{date,label,slots:[{time,url,start}]}] }.
+    // Steps: 1) month grid  2) times of the chosen day  3) name + email form  4) "You're booked" screen.
+    // Booking happens right here via POST /api/calendly/book. If the backend is older (no slot.start) or Calendly
+    // refuses the in-chat booking, the time opens Calendly's own booking page instead.
+    function buildCalendar(cal, opts) {
+        opts = opts || {};
+        const API = 'https://comex-backend.vercel.app';
         const mk = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; };
         const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
         const safeUrl = (u) => (/^https:\/\//i.test(String(u || '')) ? String(u) : null);
+        const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
         const days = (cal && Array.isArray(cal.days) ? cal.days : []).filter(d =>
             d && /^\d{4}-\d{2}-\d{2}$/.test(d.date) && Array.isArray(d.slots) && d.slots.some(s => safeUrl(s && s.url)));
         if (!days.length) return null;
         const byDate = {};
         days.forEach(d => { byDate[d.date] = d; });
+        const canBookInChat = cal.inChat !== false && !!opts.businessId && days.some(d => d.slots.some(s => s && s.start));
 
         let todayKey = '';
         try { todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: cal.tz || undefined }).format(new Date()); }
@@ -1018,6 +1049,7 @@
         const minYM = ym(first), maxYM = ym(last);
         let view = { ...minYM };
         const idx = (v) => v.y * 12 + v.m;
+        let picked = null;
 
         const root = mk('div', 'cc-cal');
         root.setAttribute('role', 'group');
@@ -1032,11 +1064,10 @@
         head.appendChild(sub);
         root.appendChild(head);
 
+        const ORDER = ['dates', 'times', 'form', 'done'];
+        const panes = {};
         const stage = mk('div', 'cc-cal-stage');
-        const datePane = mk('div', 'cc-cal-pane cc-left');
-        const timePane = mk('div', 'cc-cal-pane cc-off cc-right');
-        timePane.setAttribute('aria-hidden', 'true');
-        stage.appendChild(datePane); stage.appendChild(timePane);
+        ORDER.forEach(k => { panes[k] = mk('div', 'cc-cal-pane cc-off cc-right'); panes[k].setAttribute('aria-hidden', 'true'); stage.appendChild(panes[k]); });
         root.appendChild(stage);
 
         const note = mk('div', 'cc-cal-note');
@@ -1057,8 +1088,29 @@
         }
         root.appendChild(foot);
 
+        function go(name) {
+            const ai = ORDER.indexOf(name);
+            ORDER.forEach((k, i) => {
+                const p = panes[k];
+                p.classList.remove('cc-left', 'cc-right');
+                if (i === ai) { p.classList.remove('cc-off'); p.setAttribute('aria-hidden', 'false'); }
+                else { p.classList.add('cc-off', i < ai ? 'cc-left' : 'cc-right'); p.setAttribute('aria-hidden', 'true'); }
+            });
+            note.textContent = '';
+            foot.style.display = name === 'done' ? 'none' : '';
+        }
+        const backBtn = (label, fn) => {
+            const b = mk('button', 'cc-cal-back'); b.type = 'button';
+            b.innerHTML = svg('<polyline points="15 18 9 12 15 6"></polyline>');
+            b.appendChild(document.createTextNode(label));
+            b.onclick = fn;
+            return b;
+        };
+
+        // ── step 1: dates
         function renderDates() {
-            datePane.innerHTML = '';
+            const pane = panes.dates;
+            pane.innerHTML = '';
             const nav = mk('div', 'cc-cal-nav');
             const prev = mk('button', 'cc-cal-navbtn'); prev.type = 'button'; prev.setAttribute('aria-label', 'Previous month');
             prev.innerHTML = svg('<polyline points="15 18 9 12 15 6"></polyline>');
@@ -1071,7 +1123,7 @@
             nav.appendChild(prev);
             nav.appendChild(mk('div', 'cc-cal-month', new Date(Date.UTC(view.y, view.m, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })));
             nav.appendChild(next);
-            datePane.appendChild(nav);
+            pane.appendChild(nav);
 
             const grid = mk('div', 'cc-cal-grid');
             ['S', 'M', 'T', 'W', 'T', 'F', 'S'].forEach(d => grid.appendChild(mk('div', 'cc-cal-dow', d)));
@@ -1092,51 +1144,154 @@
                 }
                 grid.appendChild(btn);
             }
-            datePane.appendChild(grid);
+            pane.appendChild(grid);
         }
 
+        // ── step 2: times
         function showTimes(key) {
             const day = byDate[key];
-            timePane.innerHTML = '';
-            note.textContent = '';
-            const back = mk('button', 'cc-cal-back'); back.type = 'button';
-            back.innerHTML = svg('<polyline points="15 18 9 12 15 6"></polyline>');
-            back.appendChild(document.createTextNode('Back'));
-            back.onclick = showDates;
-            timePane.appendChild(back);
-
+            const pane = panes.times;
+            pane.innerHTML = '';
+            pane.appendChild(backBtn('Back', () => go('dates')));
             const title = mk('div', 'cc-cal-daytitle', day.label || key);
             title.appendChild(mk('small', '', `${day.slots.length} time${day.slots.length === 1 ? '' : 's'} available`));
-            timePane.appendChild(title);
+            pane.appendChild(title);
 
             const list = mk('div', 'cc-cal-slots');
             day.slots.forEach(s => {
                 const url = safeUrl(s.url);
                 if (!url) return;
-                const a = mk('a', 'cc-cal-slot', s.time);
-                a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
-                a.addEventListener('click', () => {
-                    list.querySelectorAll('.cc-chosen').forEach(n => n.classList.remove('cc-chosen'));
-                    a.classList.add('cc-chosen');
-                    note.textContent = `Opening Calendly for ${day.label || key} at ${s.time} — finish booking there.`;
-                });
-                list.appendChild(a);
+                if (canBookInChat && s.start) {
+                    const b = mk('button', 'cc-cal-slot', s.time); b.type = 'button';
+                    b.onclick = () => { picked = { key, day, slot: s }; showForm(); };
+                    list.appendChild(b);
+                } else {
+                    // Older backend: no exact start time, so hand over to Calendly's page for this slot.
+                    const a = mk('a', 'cc-cal-slot', s.time);
+                    a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+                    a.addEventListener('click', () => {
+                        list.querySelectorAll('.cc-chosen').forEach(n => n.classList.remove('cc-chosen'));
+                        a.classList.add('cc-chosen');
+                        note.textContent = `Opening Calendly for ${day.label || key} at ${s.time} — finish booking there.`;
+                    });
+                    list.appendChild(a);
+                }
             });
-            timePane.appendChild(list);
-
-            datePane.classList.add('cc-off'); datePane.setAttribute('aria-hidden', 'true');
-            timePane.classList.remove('cc-off'); timePane.setAttribute('aria-hidden', 'false');
+            pane.appendChild(list);
+            go('times');
             const firstSlot = list.querySelector('.cc-cal-slot');
             if (firstSlot) setTimeout(() => { try { firstSlot.focus({ preventScroll: true }); } catch (e) {} }, 60);
         }
 
-        function showDates() {
-            note.textContent = '';
-            timePane.classList.add('cc-off'); timePane.setAttribute('aria-hidden', 'true');
-            datePane.classList.remove('cc-off'); datePane.setAttribute('aria-hidden', 'false');
+        // ── step 3: confirm form
+        function showForm() {
+            const pane = panes.form;
+            pane.innerHTML = '';
+            const contact = opts.contact || {};
+            pane.appendChild(backBtn('Back', () => showTimes(picked.key)));
+
+            const sum = mk('div', 'cc-cal-sum');
+            sum.innerHTML = svg('<rect x="3" y="4" width="18" height="18" rx="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line>');
+            const sumText = mk('div');
+            sumText.appendChild(mk('b', '', `${picked.day.label || picked.key} · ${picked.slot.time}`));
+            sumText.appendChild(mk('span', '', `${cal.durationMinutes ? cal.durationMinutes + ' min · ' : ''}${String(cal.tz || '').replace(/_/g, ' ')}`));
+            sum.appendChild(sumText);
+            pane.appendChild(sum);
+
+            const nameIn = mk('input', 'cc-cal-in'); nameIn.type = 'text'; nameIn.placeholder = 'Full name'; nameIn.autocomplete = 'name'; nameIn.maxLength = 120;
+            nameIn.setAttribute('aria-label', 'Full name'); nameIn.value = contact.name || '';
+            const emailIn = mk('input', 'cc-cal-in'); emailIn.type = 'email'; emailIn.placeholder = 'Email address'; emailIn.autocomplete = 'email'; emailIn.maxLength = 200;
+            emailIn.setAttribute('aria-label', 'Email address'); emailIn.value = contact.email || '';
+            const err = mk('div', 'cc-cal-err'); err.setAttribute('role', 'alert');
+            const btn = mk('button', 'cc-cal-confirm', 'Confirm booking'); btn.type = 'button';
+            pane.appendChild(nameIn); pane.appendChild(emailIn); pane.appendChild(err); pane.appendChild(btn);
+
+            const showErr = (msg, fallbackUrl) => {
+                err.textContent = msg;
+                const fb = safeUrl(fallbackUrl);
+                if (fb) {
+                    err.appendChild(document.createTextNode(' '));
+                    const a = mk('a', '', 'Finish on Calendly');
+                    a.href = fb; a.target = '_blank'; a.rel = 'noopener noreferrer';
+                    err.appendChild(a);
+                }
+            };
+
+            async function submit() {
+                const name = nameIn.value.trim(), email = emailIn.value.trim();
+                err.textContent = '';
+                if (name.length < 2) { showErr('Please enter your full name.'); nameIn.focus(); return; }
+                if (!EMAIL_RE.test(email)) { showErr('Please enter a valid email address.'); emailIn.focus(); return; }
+                btn.disabled = true; nameIn.disabled = true; emailIn.disabled = true;
+                btn.textContent = 'Booking…';
+                const unlock = () => { btn.disabled = false; nameIn.disabled = false; emailIn.disabled = false; btn.textContent = 'Confirm booking'; };
+                try {
+                    const r = await fetch(`${API}/api/calendly/book`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            businessId: opts.businessId, start: picked.slot.start, name, email,
+                            timezone: cal.tz || undefined,
+                            conversationId: typeof opts.conversationId === 'function' ? opts.conversationId() : undefined
+                        })
+                    });
+                    let d = null;
+                    try { d = await r.json(); } catch (e) {}
+                    if (r.ok && d && d.success) {
+                        contact.name = name; contact.email = email;
+                        cal.booked = { day: d.day, time: d.time, tz: d.tz, email: d.email || email, eventName: d.eventName, durationMinutes: d.durationMinutes, rescheduleUrl: d.rescheduleUrl, cancelUrl: d.cancelUrl };
+                        showDone(cal.booked);
+                        if (typeof opts.onBooked === 'function') { try { opts.onBooked(cal.booked); } catch (e) {} }
+                        return;
+                    }
+                    unlock();
+                    if (d && d.code === 'slot_unavailable') {
+                        // Someone else took it: drop it from the list and send the visitor back to pick another time.
+                        const dd = byDate[picked.key];
+                        dd.slots = dd.slots.filter(s => s !== picked.slot);
+                        if (!dd.slots.length) { delete byDate[picked.key]; renderDates(); go('dates'); }
+                        else showTimes(picked.key);
+                        note.textContent = (d.message || 'That time was just taken.') + ' Please choose another.';
+                        return;
+                    }
+                    showErr((d && d.message) || 'We could not complete the booking. Please try again.', d && d.fallbackUrl);
+                } catch (e) {
+                    unlock();
+                    showErr('Connection problem. Please check your internet and try again.');
+                }
+            }
+            btn.onclick = submit;
+            [nameIn, emailIn].forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } }));
+            go('form');
+            setTimeout(() => { try { (nameIn.value ? emailIn : nameIn).focus({ preventScroll: true }); } catch (e) {} }, 80);
+        }
+
+        // ── step 4: confirmation
+        function showDone(b) {
+            const pane = panes.done;
+            pane.innerHTML = '';
+            const wrap = mk('div', 'cc-cal-done');
+            const tick = mk('div', 'cc-cal-tick');
+            tick.innerHTML = svg('<polyline points="20 6 9 17 4 12"></polyline>');
+            wrap.appendChild(tick);
+            wrap.appendChild(mk('div', 'cc-cal-done-title', "You're booked!"));
+            const lines = mk('div', 'cc-cal-done-lines');
+            if (b.eventName) lines.appendChild(mk('b', '', String(b.eventName)));
+            lines.appendChild(mk('span', '', `${b.day} · ${b.time}`));
+            lines.appendChild(mk('span', 'cc-cal-dim', `${b.durationMinutes ? b.durationMinutes + ' min · ' : ''}${String(b.tz || '').replace(/_/g, ' ')}`));
+            wrap.appendChild(lines);
+            if (b.email) wrap.appendChild(mk('div', 'cc-cal-done-mail', `A confirmation email is on its way to ${b.email}.`));
+            const links = mk('div', 'cc-cal-done-links');
+            const rs = safeUrl(b.rescheduleUrl), cn = safeUrl(b.cancelUrl);
+            if (rs) { const a = mk('a', '', 'Reschedule'); a.href = rs; a.target = '_blank'; a.rel = 'noopener noreferrer'; links.appendChild(a); }
+            if (cn) { const a = mk('a', '', 'Cancel'); a.href = cn; a.target = '_blank'; a.rel = 'noopener noreferrer'; links.appendChild(a); }
+            if (links.childNodes.length) wrap.appendChild(links);
+            pane.appendChild(wrap);
+            go('done');
         }
 
         renderDates();
+        if (cal.booked) showDone(cal.booked); else go('dates');
         return root;
     }
 
@@ -1184,6 +1339,21 @@
             const intro = text.slice(0, head).replace(/\n{3,}/g, '\n\n').trim();
             return { text: intro || 'Here are the open times. Pick a date and time.', cal: { tz, eventName: '', durationMinutes: 0, fullCalendarUrl: fullM ? fullM[1] : null, days } };
         } catch (e) { return null; }
+    }
+
+    // Name/email the visitor typed into a booking form, so a second booking in this session is pre-filled.
+    const calContact = {};
+    function mountCalendar(cal) {
+        return buildCalendar(cal, {
+            businessId,
+            contact: calContact,
+            conversationId: () => conversationId,
+            onBooked: (b) => {
+                // Let the AI know the booking is done (worded so it does not re-trigger the booking flow).
+                chatHistory.push({ role: 'assistant', content: `Confirmed for ${b.day} at ${b.time} (${b.tz}). A confirmation email was sent to ${b.email}.` });
+                saveSession();
+            }
+        });
     }
 
     function appendMsg(text, isUser, opts) {
@@ -1288,7 +1458,7 @@
             const bodyWrap = document.createElement('div');
             bodyWrap.className = 'cc-agent-body';
             bodyWrap.appendChild(bubbleEl);
-            if (opts.cal) { const calEl = buildCalendar(opts.cal); if (calEl) bodyWrap.appendChild(calEl); }
+            if (opts.cal) { const calEl = mountCalendar(opts.cal); if (calEl) bodyWrap.appendChild(calEl); }
             bodyWrap.appendChild(metaRow);
             container.appendChild(bodyWrap);
         }
@@ -1758,7 +1928,7 @@
             if (!data.calendar) { const fx = extractCalendarFromReply(reply); if (fx) { reply = fx.text; data.calendar = fx.cal; } }
             bubbleEl.innerHTML = parseMarkdown(reply);
             const oldCal = container.querySelector('.cc-cal'); if (oldCal) oldCal.remove();
-            if (data.calendar) { const calEl = buildCalendar(data.calendar); if (calEl) bubbleEl.insertAdjacentElement('afterend', calEl); }
+            if (data.calendar) { const calEl = mountCalendar(data.calendar); if (calEl) bubbleEl.insertAdjacentElement('afterend', calEl); }
             if (chatHistory.length && chatHistory[chatHistory.length - 1].role === 'assistant') {
                 chatHistory[chatHistory.length - 1].content = reply;
             } else {
