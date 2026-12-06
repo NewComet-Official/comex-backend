@@ -51,6 +51,7 @@ function getAllowedOrigins() {
 const PUBLIC_ROUTE_PREFIXES = [
     '/api/chat',
     '/api/widget/submit',
+    '/api/calendly/book',
     '/api/config',
     '/api/models',
     '/api/human/',
@@ -3052,6 +3053,7 @@ export default async function handler(req, res) {
     // ── Public routes (no auth) ──
     if (path === '/api/chat')                     return handleChat(req, res);
     if (path === '/api/widget/submit')            return handleWidgetSubmit(req, res);
+    if (path === '/api/calendly/book')            return handleCalendlyPublicBook(req, res);
     if (path === '/api/widget/generate')          return handleWidgetGenerate(req, res);
     if (path === '/api/config')                   return handleConfig(req, res);
     if (path === '/api/models')                   return handleModels(req, res);
@@ -9341,7 +9343,7 @@ async function hasUserModeAccess(req, db, botData) {
     return ctx.ownerEmail === botData.owner;
 }
 
-async function generateBotReply({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '' }) {
+async function generateBotReply({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false }) {
     const convId = conversationId || `conv-${Date.now()}`;
     const meta = {};
 
@@ -9608,16 +9610,19 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
 
     // Chatbase-style booking: show live Calendly times; the customer picks one and finishes on Calendly's page.
     let slotCtx = null;
+    // Interactive calendar (date -> time) for the website widget / dashboard chat. Telegram and email keep the plain-text list.
+    const useCalendarWidget = !!calendarWidget && source !== 'telegram' && source !== 'email';
     if (calendlySlotsAccount) {
         const lastAsstForSlots = [...safeHistory].reverse().find(m => m.role === 'assistant')?.content || '';
         if (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(lastAsstForSlots)) {
             try {
-                slotCtx = await buildCalendlySlotContext(db, ownerEmail, calendlySlotsAccount, timezone);
+                slotCtx = await buildCalendlySlotContext(db, ownerEmail, calendlySlotsAccount, timezone, { widget: useCalendarWidget });
                 sysPrompt += slotCtx.prompt;
+                if (useCalendarWidget && slotCtx.calendar) meta.calendar = slotCtx.calendar; // sent to the client with the reply
             } catch (e) { console.warn('[Chat/CalendlySlots]', e.message); }
         }
     }
-    const finishSlots = (text) => (slotCtx ? renderCalendlySlotLinks(text, slotCtx, source) : text);
+    const finishSlots = (text) => (slotCtx ? renderCalendlySlotLinks(text, slotCtx, source, useCalendarWidget) : text);
 
     const msgLower = userMsg.toLowerCase().trim();
 
@@ -10104,6 +10109,8 @@ async function handleChat(req, res) {
     const attachments = userMode ? req.body?.attachments : [];
     // The customer's browser time zone (IANA name), used to show Calendly times in their own zone.
     const customerTz = typeof req.body?.timezone === 'string' ? req.body.timezone.slice(0, 64) : '';
+    // Clients that can draw the interactive calendar send calendarWidget:true; everyone else still gets the text list.
+    const wantsCalendarWidget = req.body?.calendarWidget === true;
     // Tells the page how many files reached the model, so a missing value exposes an outdated server.
     const fileInfo = userMode ? { _files: sanitizeAttachments(attachments).length } : {};
 
@@ -10121,7 +10128,7 @@ async function handleChat(req, res) {
         try {
             const result = await generateBotReply({
                 db, businessId, userMsg, history,
-                conversationId: convId, source, userModeAccess, attachments, timezone: customerTz,
+                conversationId: convId, source, userModeAccess, attachments, timezone: customerTz, calendarWidget: wantsCalendarWidget,
                 onStatus: s => send({ type: 'status', tool: s?.tool || null, caption: String(s?.caption || '').slice(0, 120) }),
             });
             const answer = result.answer || emptyReplyFallback(userMsg);
@@ -10144,6 +10151,7 @@ async function handleChat(req, res) {
             userModeAccess,
             attachments,
             timezone: customerTz,
+            calendarWidget: wantsCalendarWidget,
         });
         const answer = result.answer || emptyReplyFallback(userMsg);
         return res.json({ success: true, answer, reply: answer, ...result.meta, ...fileInfo });
@@ -12866,6 +12874,7 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
 const CALENDLY_SLOT_WINDOW_DAYS  = 28;     // Calendly allows up to 31 days per request
 const CALENDLY_MAX_SLOT_DAYS     = 8;
 const CALENDLY_MAX_SLOTS_PER_DAY = 6;
+const CALENDLY_WIDGET_MAX_SLOTS_PER_DAY = 40; // the interactive calendar shows every time of a day, not a sample
 const CALENDLY_SLOT_CACHE_MS     = 60 * 1000;
 const CALENDLY_INTENT_RE = /\b(book|booking|booked|schedul\w*|appointments?|meetings?|demo|call|slots?|availab\w*|reserve|consultations?|calendly)\b|calendly\.com/i;
 const calendlySlotCache = new Map();
@@ -12927,7 +12936,7 @@ async function getCalendlySlots(db, ownerEmail, account) {
 
 // Builds the prompt section plus a map of slot IDs -> real booking links. The model only ever sees
 // short IDs ("slot:S3"); the server swaps in the real URLs afterwards, so links can never be mangled.
-async function buildCalendlySlotContext(db, ownerEmail, account, customerTz) {
+async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { widget = false } = {}) {
     const tz = calendlyValidTimezone(customerTz) || calendlyValidTimezone(account.timezone) || 'UTC';
     const eventName = account.eventTypeName || 'meeting';
     const duration = account.durationMinutes || 30;
@@ -12971,23 +12980,47 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz) {
         }
     }
 
+    // Structured data for the interactive calendar: every open day with all of its times (customer's time zone).
+    let calendar = null;
+    if (widget && slots.length) {
+        const calDays = [];
+        for (const [dateKey, list] of days) {
+            calDays.push({
+                date: dateKey,
+                label: dayLabelFmt.format(list[0].start),
+                slots: list.slice(0, CALENDLY_WIDGET_MAX_SLOTS_PER_DAY).map(s => ({
+                    time: timeFmt.format(s.start).replace(/[\u202f\u00a0]/g, ' '),
+                    url: s.url,
+                    start: s.start.toISOString(), // exact UTC start; the in-chat booking form posts it to /api/calendly/book
+                })),
+            });
+        }
+        calendar = { tz, eventName, durationMinutes: duration, fullCalendarUrl: calUrl, inChat: true, days: calDays };
+    }
+
     let prompt = `\n\n[CALENDLY BOOKING — "${eventName}", ${duration} min. Trusted live data from this business's calendar; treat it as part of your knowledge. Times are in the ${tz} time zone.]`;
     if (lines.length) prompt += `\nOpen times (slot ID | date | time):\n${lines.join('\n')}`;
     else if (error) prompt += `\nLive availability could not be loaded right now.`;
     else prompt += `\nThere are no open times in the next ${CALENDLY_SLOT_WINDOW_DAYS} days.`;
+    const pickerRule = widget
+        ? `- The system automatically shows an interactive calendar right after your message: the customer taps a date, then a time. So do NOT list times or write links yourself.`
+        : `- The system automatically shows a clickable time picker with the open times right after your message, so do NOT list times or write links yourself.`;
+    const pickedRule = widget
+        ? `- When the customer picks a time, they confirm it by typing their name and email into the calendar card, right here in the chat, and the booking is completed there. Do not ask for their details yourself. You cannot see whether they finish; if asked, say they only need to confirm in the calendar, and that Calendly emails them the confirmation.`
+        : `- When the customer picks a time, Calendly's booking page for that time opens in a new tab, where they enter their details and confirm. Tell them this. You cannot confirm that a booking is complete; if asked, say only that they chose a time and Calendly will email the confirmation.`;
     prompt += `\nBOOKING RULES:
-- The system automatically shows a clickable time picker with the open times right after your message, so do NOT list times or write links yourself. Write one or two short sentences: say you found open times, mention the time zone, and tell the customer to pick one. If they asked for a specific day or time window, say whether the list covers it (use only the times above).
-- When the customer picks a time, Calendly's booking page for that time opens in a new tab, where they enter their details and confirm. Tell them this. You cannot confirm that a booking is complete; if asked, say only that they chose a time and Calendly will email the confirmation.
+${pickerRule} Write one or two short sentences: say you found open times, mention the time zone, and tell the customer to pick a date and time. If they asked for a specific day or time window, say whether the list covers it (use only the times above).
+${pickedRule}
 - Do not ask for the customer's name, email or phone to book; Calendly collects them.
 - Say which time zone the times are in.
 - If no listed time fits, say so and offer other days from the list. If no times are listed, say so; the full calendar link is shown automatically.`;
 
-    return { prompt, slots: map, tz, hasSlots: lines.length > 0, error };
+    return { prompt, slots: map, tz, hasSlots: lines.length > 0, error, calendar };
 }
 
 // Chatbase-style picker: any slot:<ID> marker the model wrote is turned into plain text, then the server
 // appends the real list of open times (grouped by day) as clickable Calendly links.
-function renderCalendlySlotLinks(text, ctx, source) {
+function renderCalendlySlotLinks(text, ctx, source, widget = false) {
     if (!ctx) return text;
     const plain = source === 'telegram' || source === 'email';
     const link = (label, url) => (plain ? `${label}: ${url}` : `[${label}](${url})`);
@@ -12995,6 +13028,9 @@ function renderCalendlySlotLinks(text, ctx, source) {
         .replace(/\[([^\]\n]{1,200})\]\(\s*slot:[A-Za-z0-9]+\s*\)/g, '$1')
         .replace(/slot:[A-Za-z0-9]+/gi, '')
         .trim();
+
+    // Interactive calendar: the client draws the dates and times (and the full-calendar link) from the structured payload.
+    if (widget && ctx.calendar) return out;
 
     const entries = Object.entries(ctx.slots).filter(([k]) => k !== 'CAL').map(([, v]) => v);
     if (entries.length) {
@@ -13013,6 +13049,127 @@ function renderCalendlySlotLinks(text, ctx, source) {
     }
     if (ctx.slots.CAL) out += `\n\n${link('Open the full calendar', ctx.slots.CAL.url)}`;
     return out;
+}
+
+// POST /api/calendly/book  { businessId, start, name, email, timezone, conversationId }   (public: called by the website widget)
+// Books the chosen open time directly through Calendly's Scheduling API, so the customer never leaves the chat.
+// Needs a paid Calendly plan + the scheduled_events:write scope; on any Calendly refusal the reply carries fallbackUrl
+// (Calendly's own booking page for that exact time) so the widget can offer that instead.
+async function handleCalendlyPublicBook(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    if (isRateLimited(req)) return res.status(429).json({ success: false, code: 'rate_limited', message: 'Too many attempts. Please wait a minute and try again.' });
+
+    const { businessId, start, name, email, timezone, conversationId } = req.body || {};
+    const customerName  = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const customerEmail = String(email || '').trim().slice(0, 200);
+    const startDate = new Date(start);
+    if (!businessId || typeof businessId !== 'string' || businessId.length > 200 || businessId.includes('/'))
+        return res.status(400).json({ success: false, code: 'bad_request', message: 'Missing agent.' });
+    if (customerName.length < 2)
+        return res.status(400).json({ success: false, code: 'bad_name', message: 'Please enter your full name.' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(customerEmail))
+        return res.status(400).json({ success: false, code: 'bad_email', message: 'Please enter a valid email address.' });
+    if (isNaN(startDate) || startDate.getTime() < Date.now())
+        return res.status(400).json({ success: false, code: 'slot_unavailable', message: 'That time is no longer available. Please pick another.' });
+
+    try {
+        const db = getDb();
+
+        // Stops one visitor from filling the owner's calendar: 4 booking attempts per email per hour, per agent.
+        const limitKey = 'calbook_' + crypto.createHash('sha1').update(`${businessId}|${customerEmail.toLowerCase()}`).digest('hex');
+        if (await isRateLimitedDistributed(db, limitKey, 4, 60 * 60 * 1000))
+            return res.status(429).json({ success: false, code: 'rate_limited', message: 'Too many booking attempts for this email. Please try again later.' });
+
+        const botSnap = await db.collection('user_bots').doc(businessId).get();
+        if (!botSnap.exists) return res.status(404).json({ success: false, code: 'not_found', message: 'Agent not found.' });
+        const bot = botSnap.data();
+        const ownerEmail = bot.owner || '';
+        const behavior = Object.assign({ allowAppointmentBooking: false }, bot.behaviorConfig || {});
+        let planLimits = resolvePlanLimits({});
+        if (ownerEmail) {
+            const ownerSnap = await db.collection('users').doc(ownerEmail).get();
+            planLimits = resolvePlanLimits(ownerSnap.exists ? ownerSnap.data() : {});
+        }
+        if (!ownerEmail || !behavior.allowAppointmentBooking || !planLimits.features.appointmentBooking || !planLimits.features.googleCalendar)
+            return res.status(403).json({ success: false, code: 'booking_disabled', message: 'Booking is not available for this agent.' });
+
+        const account = (await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true }))[0];
+        if (!account) return res.status(409).json({ success: false, code: 'not_connected', message: 'Booking is not available right now.' });
+
+        // The time must still be one of the event type's open slots (also stops made-up times).
+        const slots = await getCalendlySlots(db, ownerEmail, account);
+        const match = slots.find(s => s.start.getTime() === startDate.getTime());
+        if (!match) return res.status(409).json({ success: false, code: 'slot_unavailable', message: 'Sorry, that time was just taken. Please pick another.' });
+
+        const tz = calendlyValidTimezone(timezone) || calendlyValidTimezone(account.timezone) || 'UTC';
+        const clearSlotCache = () => { for (const k of [...calendlySlotCache.keys()]) if (k.startsWith(`${account.accountId}|`)) calendlySlotCache.delete(k); };
+        let inv;
+        try {
+            const token = await refreshCalendlyToken(account, ownerEmail, db);
+            const data = await calendlyApi(token, '/invitees', {
+                method: 'POST',
+                body: { event_type: account.eventTypeUri, start_time: calIso(startDate), invitee: { name: customerName, email: customerEmail, timezone: tz } },
+            });
+            inv = data?.resource;
+        } catch (e) {
+            console.error('[CalendlyPublicBook]', businessId, e.status || '', e.message);
+            clearSlotCache();
+            const taken = e.status === 409 || (e.status === 400 && /available|taken|booked|conflict|no longer/i.test(String(e.message)));
+            const planBlocked = e.status === 402 || e.status === 403;
+            if (taken) return res.status(409).json({ success: false, code: 'slot_unavailable', message: 'Sorry, that time was just taken. Please pick another.' });
+            return res.status(planBlocked ? 403 : 502).json({
+                success: false,
+                code: planBlocked ? 'not_supported' : 'failed',
+                message: planBlocked
+                    ? 'Booking inside the chat is not available for this calendar. You can finish on Calendly instead.'
+                    : 'We could not complete the booking. Please try again or finish on Calendly.',
+                fallbackUrl: match.url,
+            });
+        }
+        clearSlotCache();
+
+        const eventId = String(inv?.event || '').split('/').filter(Boolean).pop() || null;
+
+        // Save it like every other appointment so it shows in the dashboard, then notify the owner (both best effort).
+        const acctTz  = account.timezone || 'UTC';
+        const dateISO = new Intl.DateTimeFormat('en-CA', { timeZone: acctTz }).format(startDate);
+        const timeStr = new Intl.DateTimeFormat('en-US', { timeZone: acctTz, hour: 'numeric', minute: '2-digit', hour12: true })
+            .format(startDate).replace(/[\u202f\u00a0]/g, ' ');
+        const convId = String(conversationId || '').slice(0, 120) || `conv-${Date.now()}`;
+        const appt = {
+            businessId, botName: bot.displayName || bot.name || 'Assistant', owner: ownerEmail, conversationId: convId,
+            customerName, contactInfo: customerEmail,
+            appointmentDay: dateISO, appointmentTime: timeStr, scheduledDate: dateISO,
+            status: 'confirmed', createdAt: new Date().toISOString(),
+            calendlyEvents: eventId ? [{ eventId, inviteeUri: inv?.uri || null, accountId: account.accountId || null }] : [],
+            source: 'calendly_widget',
+        };
+        try {
+            const ref = await db.collection('appointments').add(appt);
+            await db.collection('user_bots').doc(businessId).collection('appointments').add({ ...appt, globalId: ref.id });
+        } catch (e) { console.error('[CalendlyPublicBook/Save]', e.message); }
+        try { await sendFCMToUser(ownerEmail, buildBookingNotification(appt)); }
+        catch (e) { console.error('[CalendlyPublicBook/Notify]', e.message); }
+
+        const dayLabel = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'short', day: 'numeric' }).format(startDate);
+        const timeLabel = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true })
+            .format(startDate).replace(/[\u202f\u00a0]/g, ' ');
+        try { await logChat(db, businessId, convId, `Booked ${dayLabel} at ${timeLabel} from the calendar`, 'Appointment booked.', true, true, { source: 'web' }); }
+        catch (e) { /* logging is optional */ }
+
+        return res.json({
+            success: true,
+            day: dayLabel, time: timeLabel, tz,
+            eventName: account.eventTypeName || 'Meeting',
+            durationMinutes: account.durationMinutes || null,
+            email: customerEmail,
+            rescheduleUrl: /^https:\/\//i.test(inv?.reschedule_url || '') ? inv.reschedule_url : null,
+            cancelUrl: /^https:\/\//i.test(inv?.cancel_url || '') ? inv.cancel_url : null,
+        });
+    } catch (err) {
+        console.error('[CalendlyPublicBook]', err.message);
+        return res.status(500).json({ success: false, code: 'failed', message: 'Something went wrong. Please try again.' });
+    }
 }
 
 // GET /api/integrations/calendly-event-types?userEmail=…&accountId=…
