@@ -3087,6 +3087,8 @@ export default async function handler(req, res) {
     if (path === '/api/disconnect-calendly')      return handleDisconnectCalendly(req, res);
     if (path === '/api/integrations/calendly-status') return handleCalendlyStatus(req, res);
     if (path === '/api/integrations/calendly-primary') return handleCalendlyPrimary(req, res);
+    if (path === '/api/integrations/calendly-event-types') return handleCalendlyEventTypes(req, res);
+    if (path === '/api/integrations/calendly-event-type')  return handleCalendlyEventTypeSelect(req, res);
     if (path === '/api/report/submit')            return handleReportSubmit(req, res);
     if (path === '/api/bot/delete-cascade')       return handleBotDeleteCascade(req, res);
     if (path === '/api/bot/restore')              return handleBotRestore(req, res);
@@ -9339,7 +9341,7 @@ async function hasUserModeAccess(req, db, botData) {
     return ctx.ownerEmail === botData.owner;
 }
 
-async function generateBotReply({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [] }) {
+async function generateBotReply({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '' }) {
     const convId = conversationId || `conv-${Date.now()}`;
     const meta = {};
 
@@ -9390,6 +9392,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
     let agentActionsList = [];
     let pinnedQA = [], personality = 'default', toolsConfig = {};
     let planLimits = resolvePlanLimits({});
+    let calendlySlotsAccount = null;
     let ragMode = false, ragSummary = '', needsKnowledgeKick = false, stuffedFallback = '', ragIndexStale = false;
     let behaviorConfig = {
         allowOutOfTopic: true,
@@ -9420,6 +9423,12 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
             }
         }
         if (!planLimits.features.appointmentBooking) behaviorConfig.allowAppointmentBooking = false;
+        // Chatbase-style booking: when a Calendly account with an event type is connected, the agent shows live times
+        // and the customer finishes on Calendly. Set CALENDLY_BOOKING_MODE=legacy to keep the old in-chat booking flow.
+        if (behaviorConfig.allowAppointmentBooking && planLimits.features.googleCalendar && ownerEmail && process.env.CALENDLY_BOOKING_MODE !== 'legacy') {
+            try { calendlySlotsAccount = (await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null; }
+            catch (e) { console.warn('[Chat/CalendlyLookup]', e.message); }
+        }
 
         try { await syncBotWebsite(db, businessId, b); }
         catch (e) { console.warn('[Chat/Sync]', e.message); }
@@ -9478,12 +9487,12 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
         ? `\n- For general (non-business) questions where you are unsure, you may offer a best-effort answer clearly labelled as such. For anything specific to this business, never guess: say the information isn't available.`
         : `\n- If you do not know the answer or it is not in the provided context, honestly say you don't have that information instead of guessing, inferring or making something up.`;
 
-    const bookingEnabled = !!behaviorConfig.allowAppointmentBooking;
+    const bookingEnabled = !!behaviorConfig.allowAppointmentBooking && !calendlySlotsAccount;
     sysPrompt += (PERSONALITY_PROMPTS[personality] || '') + INJECTION_GUARD;
     if (bookingEnabled) {
         sysPrompt += BOOKING_SYSTEM_SUFFIX;
     } else {
-        sysPrompt += `\n\n- Appointment booking is DISABLED for this agent. If a user asks to book an appointment, politely let them know booking isn't available here and offer to help another way.`;
+        if (!calendlySlotsAccount) sysPrompt += `\n\n- Appointment booking is DISABLED for this agent. If a user asks to book an appointment, politely let them know booking isn't available here and offer to help another way.`;
     }
 
     const humanHandoffEnabled = behaviorConfig.allowHumanHandoff !== false;
@@ -9596,6 +9605,19 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
             sysPrompt += stuffedFallback; // never leave the agent without knowledge
         }
     }
+
+    // Chatbase-style booking: show live Calendly times; the customer picks one and finishes on Calendly's page.
+    let slotCtx = null;
+    if (calendlySlotsAccount) {
+        const lastAsstForSlots = [...safeHistory].reverse().find(m => m.role === 'assistant')?.content || '';
+        if (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(lastAsstForSlots)) {
+            try {
+                slotCtx = await buildCalendlySlotContext(db, ownerEmail, calendlySlotsAccount, timezone);
+                sysPrompt += slotCtx.prompt;
+            } catch (e) { console.warn('[Chat/CalendlySlots]', e.message); }
+        }
+    }
+    const finishSlots = (text) => (slotCtx ? renderCalendlySlotLinks(text, slotCtx, source) : text);
 
     const msgLower = userMsg.toLowerCase().trim();
 
@@ -9775,6 +9797,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
                     { role: 'user', content: llmUserMsg },
                 ],
             }) || emptyReplyFallback(userMsg);
+            finalAnswer = finishSlots(finalAnswer);
             const uniqueSources = [...new Set(loop.sources)].slice(0, 4);
             if (uniqueSources.length) finalAnswer += '\n\nSources:\n' + uniqueSources.map(u => `- ${u}`).join('\n');
             await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source });
@@ -9854,7 +9877,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
 
         let calendlyAcct = null;
         if (ownerEmail && planLimits.features.googleCalendar) {
-            const calAccounts = await getCalendlyAccounts(db, ownerEmail);
+            const calAccounts = await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true });
             calendlyAcct = calAccounts[0] || null;
             if (calAccounts.length) {
                 const avail = await findAvailableCalendlyAccount(calAccounts, dateISO, appointmentTime, ownerEmail, db);
@@ -9965,10 +9988,10 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
                 };
             }
 
-            const finalAnswer = followUpChoice?.content?.trim() ||
+            const finalAnswer = finishSlots(followUpChoice?.content?.trim() ||
                 (executed.every(e => e.result?.success)
                     ? "Done — that action completed successfully."
-                    : "I wasn't able to complete that action. Please try again or contact support.");
+                    : "I wasn't able to complete that action. Please try again or contact support."));
 
             await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source });
             return {
@@ -9982,12 +10005,13 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
         }
     }
 
-    const answer = await recoverWeakReply({
+    let answer = await recoverWeakReply({
         answer: choice?.content?.trim() || '',
         userMsg: llmUserMsg,
         modelKey,
         baseMessages,
     }) || emptyReplyFallback(userMsg);
+    answer = finishSlots(answer);
     await logChat(db, businessId, convId, userMsg, answer, true, false, { source });
     return { answer, meta: { ...meta, _agent: routedAgent?.name || null } };
 }
@@ -10078,6 +10102,8 @@ async function handleChat(req, res) {
         }
     }
     const attachments = userMode ? req.body?.attachments : [];
+    // The customer's browser time zone (IANA name), used to show Calendly times in their own zone.
+    const customerTz = typeof req.body?.timezone === 'string' ? req.body.timezone.slice(0, 64) : '';
     // Tells the page how many files reached the model, so a missing value exposes an outdated server.
     const fileInfo = userMode ? { _files: sanitizeAttachments(attachments).length } : {};
 
@@ -10095,7 +10121,7 @@ async function handleChat(req, res) {
         try {
             const result = await generateBotReply({
                 db, businessId, userMsg, history,
-                conversationId: convId, source, userModeAccess, attachments,
+                conversationId: convId, source, userModeAccess, attachments, timezone: customerTz,
                 onStatus: s => send({ type: 'status', tool: s?.tool || null, caption: String(s?.caption || '').slice(0, 120) }),
             });
             const answer = result.answer || emptyReplyFallback(userMsg);
@@ -10117,6 +10143,7 @@ async function handleChat(req, res) {
             source,
             userModeAccess,
             attachments,
+            timezone: customerTz,
         });
         const answer = result.answer || emptyReplyFallback(userMsg);
         return res.json({ success: true, answer, reply: answer, ...result.meta, ...fileInfo });
@@ -10454,7 +10481,8 @@ async function handleOAuthTicket(req, res) {
 // Booking uses the Scheduling API (POST /invitees), which requires a paid Calendly plan.
 const CALENDLY_API  = 'https://api.calendly.com';
 const CALENDLY_AUTH = 'https://auth.calendly.com';
-const CALENDLY_DEFAULT_SCOPES = 'users:read event_types:read scheduled_events:write';
+// availability:read is required by GET /event_type_available_times (live slots).
+const CALENDLY_DEFAULT_SCOPES = 'users:read event_types:read availability:read scheduled_events:write';
 
 function calendlyRedirectUri(req) {
     return process.env.CALENDLY_REDIRECT_URI || `https://${req.headers.host}/api/oauth/calendly/callback`;
@@ -10542,9 +10570,8 @@ async function handleCalendlyCallback(req, res) {
             params: { user: me.uri, active: 'true', count: 100 },
         });
         // Bookable by the API: active, one-on-one, standard (not one-off) event types.
-        const usable = (types?.collection || []).filter(t =>
-            t.active !== false && t.kind !== 'group' && t.type !== 'AdhocEventType' && !t.secret);
-        if (!usable.length) return back('calendly_error', 'no_active_event_type');
+        const usable = (types?.collection || []).filter(calendlyUsableEventType);
+        // Like Chatbase: connecting never fails just because there is no event type yet. The owner picks one in the dashboard.
 
         const db       = getDb();
         // Also migrates a pre-multi-account connection into the new structure.
@@ -10556,7 +10583,7 @@ async function handleCalendlyCallback(req, res) {
 
         // Reconnecting an account keeps its event type if it still exists, otherwise pick the one closest to 30 min.
         let chosen = usable.find(t => t.uri === previous?.eventTypeUri);
-        if (!chosen) chosen = [...usable].sort((a, b) => Math.abs((a.duration || 30) - 30) - Math.abs((b.duration || 30) - 30))[0];
+        if (!chosen) chosen = [...usable].sort((a, b) => Math.abs((a.duration || 30) - 30) - Math.abs((b.duration || 30) - 30))[0] || { uri: null, name: null, duration: 30, scheduling_url: null };
 
         const integrationsPatch = {
             calendlyAccounts: {
@@ -10571,6 +10598,8 @@ async function handleCalendlyCallback(req, res) {
                     name:            me.name || null,
                     timezone:        me.timezone || 'UTC',
                     schedulingUrl:   me.scheduling_url || null,
+                    eventTypeSchedulingUrl: chosen.scheduling_url || null,
+                    scope:           tokens.scope || null,
                     eventTypeUri:    chosen.uri,
                     eventTypeName:   chosen.name || null,
                     durationMinutes: chosen.duration || 30,
@@ -10587,7 +10616,7 @@ async function handleCalendlyCallback(req, res) {
         }, { merge: true });
 
         const label = me.email || me.name || '';
-        return res.redirect(302, `${appUrl}?calendly_connected=1&calendly_account=${encodeURIComponent(label)}`);
+        return res.redirect(302, `${appUrl}?calendly_connected=1&calendly_account=${encodeURIComponent(label)}${chosen.uri ? '' : '&calendly_no_event=1'}`);
     } catch (err) {
         console.error('[OAuth/Calendly]', err.message);
         return res.status(500).send(`Server error: ${err.message}`);
@@ -10618,6 +10647,9 @@ async function handleCalendlyStatus(req, res) {
                 name:            a.name || null,
                 label:           a.email || a.name || 'Calendly account',
                 eventTypeName:   a.eventTypeName || null,
+                eventTypeUri:    a.eventTypeUri || null,
+                needsEventType:  !a.eventTypeUri,
+                needsReconnect:  !/availability:read/.test(String(a.scope || '')),
                 durationMinutes: a.durationMinutes || null,
                 schedulingUrl:   a.schedulingUrl || null,
                 timezone:        a.timezone || null,
@@ -12620,7 +12652,7 @@ async function loadCalendlyState(db, ownerEmail) {
     }
 
     const accounts = Object.entries(map)
-        .filter(([, v]) => v && v.connected && v.eventTypeUri)
+        .filter(([, v]) => v && v.connected)
         .map(([id, v]) => ({ ...v, accountId: id }))
         .sort((a, b) => {
             if (a.accountId === primaryId) return -1;
@@ -12630,14 +12662,15 @@ async function loadCalendlyState(db, ownerEmail) {
     return { accounts, primaryId: accounts[0]?.accountId || null };
 }
 
-async function getCalendlyAccounts(db, ownerEmail) {
-    return (await loadCalendlyState(db, ownerEmail)).accounts;
+async function getCalendlyAccounts(db, ownerEmail, { bookableOnly = false } = {}) {
+    const all = (await loadCalendlyState(db, ownerEmail)).accounts;
+    return bookableOnly ? all.filter(a => a.eventTypeUri) : all;
 }
 
 // The default account, or a specific one when accountId is given.
 async function getCalendlyAccount(db, ownerEmail, accountId = null) {
     if (!ownerEmail) return null;
-    const accounts = await getCalendlyAccounts(db, ownerEmail);
+    const accounts = await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true });
     if (!accounts.length) return null;
     return (accountId && accounts.find(a => a.accountId === accountId)) || accounts[0];
 }
@@ -12782,6 +12815,7 @@ async function checkCalendarAvailability(account, dateISO, timeStr, ownerEmail, 
 // Books the slot through Calendly's Scheduling API. Calendly needs the customer's email;
 // if the contact info has none, the appointment is still saved in Mebor but not sent to Calendly.
 async function addCalendarEvent(account, appt, ownerEmail, db) {
+    if (!account?.eventTypeUri) { console.warn('[Calendly] Skipped booking: no event type selected.'); return null; }
     const parsed = parseTime(appt.appointmentTime);
     if (!parsed) { console.error(`[Calendly] Cannot parse time "${appt.appointmentTime}"`); return null; }
 
@@ -12816,5 +12850,202 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
     } catch (e) {
         console.error('[Calendly] Booking error:', e.status || '', e.message);
         return null;
+    }
+}
+
+
+// ════════════════════════════════════════════════════════════════════════════
+// CALENDLY — CHATBASE-STYLE LIVE AVAILABILITY
+// The agent shows real open times from the event type the owner picked. The customer
+// chooses one and Calendly's own booking page (scheduling_url) opens for that time.
+// Nothing is booked through the Scheduling API, so the Calendly account needs no paid plan for this.
+//   • Calendly connects even when the account has no event type yet.
+//   • The owner picks the event type per account (GET/POST /api/integrations/calendly-event-type[s]).
+//   • Times are shown in the customer's browser time zone (request body "timezone"), falling back to the account's.
+//   • Needs the OAuth scope availability:read (accounts connected earlier must reconnect once).
+// ════════════════════════════════════════════════════════════════════════════
+const CALENDLY_SLOT_WINDOW_DAYS  = 28;     // Calendly allows up to 31 days per request
+const CALENDLY_MAX_SLOT_DAYS     = 8;
+const CALENDLY_MAX_SLOTS_PER_DAY = 6;
+const CALENDLY_SLOT_CACHE_MS     = 60 * 1000;
+const CALENDLY_INTENT_RE = /\b(book|booking|booked|schedul\w*|appointments?|meetings?|demo|call|slots?|availab\w*|reserve|consultations?|calendly)\b|calendly\.com/i;
+const calendlySlotCache = new Map();
+
+// Active, personal (not group / one-off) event types. Hidden ("secret") ones are fine.
+function calendlyUsableEventType(t) {
+    return !!t && t.active !== false && t.kind !== 'group' && t.type !== 'AdhocEventType';
+}
+
+function calendlyValidTimezone(tz) {
+    const s = String(tz || '').trim();
+    if (!s || s.length > 64) return null;
+    try { new Intl.DateTimeFormat('en-US', { timeZone: s }); return s; } catch { return null; }
+}
+
+async function listCalendlyEventTypes(db, ownerEmail, account) {
+    const token = await refreshCalendlyToken(account, ownerEmail, db);
+    const data = await calendlyApi(token, '/event_types', { params: { user: account.userUri, active: 'true', count: 100 } });
+    return (data?.collection || []).filter(calendlyUsableEventType).map(t => ({
+        uri: t.uri,
+        name: t.name || 'Untitled event',
+        durationMinutes: t.duration || 30,
+        schedulingUrl: t.scheduling_url || null,
+        hidden: !!t.secret,
+    }));
+}
+
+async function getCalendlySlots(db, ownerEmail, account) {
+    const key = `${account.accountId}|${account.eventTypeUri}`;
+    const hit = calendlySlotCache.get(key);
+    if (hit && Date.now() - hit.at < CALENDLY_SLOT_CACHE_MS) return hit.slots;
+
+    const token = await refreshCalendlyToken(account, ownerEmail, db);
+    const from = new Date(Date.now() + 5 * 60 * 1000); // must be in the future
+    const to   = new Date(Date.now() + CALENDLY_SLOT_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+    const data = await calendlyApi(token, '/event_type_available_times', {
+        params: { event_type: account.eventTypeUri, start_time: calIso(from), end_time: calIso(to) },
+    });
+    const slots = (data?.collection || [])
+        .filter(s => s.status === 'available' && s.start_time && s.scheduling_url)
+        .map(s => ({ start: new Date(s.start_time), url: String(s.scheduling_url) }))
+        .filter(s => !isNaN(s.start) && /^https:\/\//i.test(s.url))
+        .sort((a, b) => a.start - b.start);
+    if (calendlySlotCache.size > 200) calendlySlotCache.clear();
+    calendlySlotCache.set(key, { at: Date.now(), slots });
+    return slots;
+}
+
+// Builds the prompt section plus a map of slot IDs -> real booking links. The model only ever sees
+// short IDs ("slot:S3"); the server swaps in the real URLs afterwards, so links can never be mangled.
+async function buildCalendlySlotContext(db, ownerEmail, account, customerTz) {
+    const tz = calendlyValidTimezone(customerTz) || calendlyValidTimezone(account.timezone) || 'UTC';
+    const eventName = account.eventTypeName || 'meeting';
+    const duration = account.durationMinutes || 30;
+    const calUrl = account.eventTypeSchedulingUrl || account.schedulingUrl || null;
+    const map = {};
+    if (calUrl) map.CAL = { url: calUrl, label: 'Open the full calendar' };
+
+    let slots = [], error = null;
+    try { slots = await getCalendlySlots(db, ownerEmail, account); }
+    catch (e) {
+        error = e.status === 403 ? 'permission' : (e.message || 'error');
+        console.warn('[Calendly/Slots]', ownerEmail, e.status || '', e.message);
+    }
+
+    const dayKeyFmt   = new Intl.DateTimeFormat('en-CA', { timeZone: tz });
+    const dayLabelFmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric' });
+    const timeFmt     = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true });
+
+    const days = new Map();
+    for (const s of slots) {
+        const k = dayKeyFmt.format(s.start);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(s);
+    }
+
+    const lines = [];
+    let n = 0;
+    for (const [, list] of [...days.entries()].slice(0, CALENDLY_MAX_SLOT_DAYS)) {
+        let picked = list;
+        if (list.length > CALENDLY_MAX_SLOTS_PER_DAY) {
+            picked = Array.from({ length: CALENDLY_MAX_SLOTS_PER_DAY },
+                (_, i) => list[Math.round(i * (list.length - 1) / (CALENDLY_MAX_SLOTS_PER_DAY - 1))]);
+        }
+        for (const s of picked) {
+            n++;
+            const id = `S${n}`;
+            const day = dayLabelFmt.format(s.start);
+            const time = timeFmt.format(s.start).replace(/[\u202f\u00a0]/g, ' ');
+            map[id] = { url: s.url, label: `${day} at ${time}`, day, time };
+            lines.push(`${id} | ${day} | ${time}`);
+        }
+    }
+
+    let prompt = `\n\n[CALENDLY BOOKING — "${eventName}", ${duration} min. Trusted live data from this business's calendar; treat it as part of your knowledge. Times are in the ${tz} time zone.]`;
+    if (lines.length) prompt += `\nOpen times (slot ID | date | time):\n${lines.join('\n')}`;
+    else if (error) prompt += `\nLive availability could not be loaded right now.`;
+    else prompt += `\nThere are no open times in the next ${CALENDLY_SLOT_WINDOW_DAYS} days.`;
+    prompt += `\nBOOKING RULES:
+- The system automatically shows a clickable time picker with the open times right after your message, so do NOT list times or write links yourself. Write one or two short sentences: say you found open times, mention the time zone, and tell the customer to pick one. If they asked for a specific day or time window, say whether the list covers it (use only the times above).
+- When the customer picks a time, Calendly's booking page for that time opens in a new tab, where they enter their details and confirm. Tell them this. You cannot confirm that a booking is complete; if asked, say only that they chose a time and Calendly will email the confirmation.
+- Do not ask for the customer's name, email or phone to book; Calendly collects them.
+- Say which time zone the times are in.
+- If no listed time fits, say so and offer other days from the list. If no times are listed, say so; the full calendar link is shown automatically.`;
+
+    return { prompt, slots: map, tz, hasSlots: lines.length > 0, error };
+}
+
+// Chatbase-style picker: any slot:<ID> marker the model wrote is turned into plain text, then the server
+// appends the real list of open times (grouped by day) as clickable Calendly links.
+function renderCalendlySlotLinks(text, ctx, source) {
+    if (!ctx) return text;
+    const plain = source === 'telegram' || source === 'email';
+    const link = (label, url) => (plain ? `${label}: ${url}` : `[${label}](${url})`);
+    let out = String(text || '')
+        .replace(/\[([^\]\n]{1,200})\]\(\s*slot:[A-Za-z0-9]+\s*\)/g, '$1')
+        .replace(/slot:[A-Za-z0-9]+/gi, '')
+        .trim();
+
+    const entries = Object.entries(ctx.slots).filter(([k]) => k !== 'CAL').map(([, v]) => v);
+    if (entries.length) {
+        const byDay = new Map();
+        for (const e of entries) {
+            if (!byDay.has(e.day)) byDay.set(e.day, []);
+            byDay.get(e.day).push(e);
+        }
+        const rows = [];
+        for (const [day, list] of byDay) {
+            rows.push(plain
+                ? list.map(e => link(`${day} at ${e.time}`, e.url)).join('\n')
+                : `- **${day}:** ` + list.map(e => link(e.time, e.url)).join(' · '));
+        }
+        out += `\n\n**Available times (${ctx.tz}):**\n` + rows.join('\n');
+    }
+    if (ctx.slots.CAL) out += `\n\n${link('Open the full calendar', ctx.slots.CAL.url)}`;
+    return out;
+}
+
+// GET /api/integrations/calendly-event-types?userEmail=…&accountId=…
+async function handleCalendlyEventTypes(req, res) {
+    const { userEmail, accountId } = req.query;
+    if (!userEmail || !accountId) return res.status(400).json({ success: false, message: 'Missing userEmail or accountId.' });
+    const auth = await requireAuth(req, res, { matches: [userEmail] });
+    if (!auth) return;
+    try {
+        const db = getDb();
+        const account = (await getCalendlyAccounts(db, userEmail)).find(a => a.accountId === accountId);
+        if (!account) return res.status(404).json({ success: false, message: 'That Calendly account is not connected.' });
+        const eventTypes = await listCalendlyEventTypes(db, userEmail, account);
+        return res.json({ success: true, eventTypes, selectedUri: account.eventTypeUri || null });
+    } catch (err) {
+        console.error('[CalendlyEventTypes]', err.message);
+        return res.status(502).json({ success: false, message: `Could not load event types from Calendly: ${err.message}` });
+    }
+}
+
+// POST /api/integrations/calendly-event-type  { userEmail, accountId, eventTypeUri }
+async function handleCalendlyEventTypeSelect(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const { userEmail, accountId, eventTypeUri } = req.body || {};
+    if (!userEmail || !accountId || !eventTypeUri) return res.status(400).json({ success: false, message: 'Missing userEmail, accountId or eventTypeUri.' });
+    const auth = await requireAuth(req, res, { matches: [userEmail], ownerOnly: true });
+    if (!auth) return;
+    try {
+        const db = getDb();
+        const account = (await getCalendlyAccounts(db, userEmail)).find(a => a.accountId === accountId);
+        if (!account) return res.status(404).json({ success: false, message: 'That Calendly account is not connected.' });
+        const chosen = (await listCalendlyEventTypes(db, userEmail, account)).find(t => t.uri === eventTypeUri);
+        if (!chosen) return res.status(400).json({ success: false, message: 'That event type is not active in this Calendly account.' });
+        await setUserSecrets(db, userEmail, { integrations: { calendlyAccounts: { [accountId]: {
+            eventTypeUri: chosen.uri,
+            eventTypeName: chosen.name,
+            durationMinutes: chosen.durationMinutes,
+            eventTypeSchedulingUrl: chosen.schedulingUrl,
+        } } } });
+        for (const k of [...calendlySlotCache.keys()]) if (k.startsWith(`${accountId}|`)) calendlySlotCache.delete(k);
+        return res.json({ success: true, eventTypeName: chosen.name });
+    } catch (err) {
+        console.error('[CalendlyEventTypeSelect]', err.message);
+        return res.status(500).json({ success: false, message: err.message });
     }
 }
