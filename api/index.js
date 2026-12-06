@@ -3086,6 +3086,7 @@ export default async function handler(req, res) {
     if (path === '/api/oauth/calendly/callback')  return handleCalendlyCallback(req, res);
     if (path === '/api/disconnect-calendly')      return handleDisconnectCalendly(req, res);
     if (path === '/api/integrations/calendly-status') return handleCalendlyStatus(req, res);
+    if (path === '/api/integrations/calendly-primary') return handleCalendlyPrimary(req, res);
     if (path === '/api/report/submit')            return handleReportSubmit(req, res);
     if (path === '/api/bot/delete-cascade')       return handleBotDeleteCascade(req, res);
     if (path === '/api/bot/restore')              return handleBotRestore(req, res);
@@ -5698,7 +5699,7 @@ async function handleWidgetSubmit(req, res) {
                         if (calendlyAcct) {
                             try {
                                 const calResult = await addCalendarEvent(calendlyAcct, appt, ownerEmail, db);
-                                if (calResult?.eventId) await apptDocRef.update({ calendlyEvents: [{ eventId: calResult.eventId, inviteeUri: calResult.inviteeUri || null }] });
+                                if (calResult?.eventId) await apptDocRef.update({ calendlyEvents: [{ eventId: calResult.eventId, inviteeUri: calResult.inviteeUri || null, accountId: calResult.accountId || null }] });
                             } catch (e) { console.error('[WidgetSubmit/Calendar]', e.message); }
                         }
                     }
@@ -9853,9 +9854,11 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
 
         let calendlyAcct = null;
         if (ownerEmail && planLimits.features.googleCalendar) {
-            calendlyAcct = await getCalendlyAccount(db, ownerEmail);
-            if (calendlyAcct) {
-                const avail = await checkCalendarAvailability(calendlyAcct, dateISO, appointmentTime, ownerEmail, db);
+            const calAccounts = await getCalendlyAccounts(db, ownerEmail);
+            calendlyAcct = calAccounts[0] || null;
+            if (calAccounts.length) {
+                const avail = await findAvailableCalendlyAccount(calAccounts, dateISO, appointmentTime, ownerEmail, db);
+                if (avail.account) calendlyAcct = avail.account;
                 if (!avail.available) {
                     const alts    = avail.suggestedTimes || [];
                     const altText = alts.length > 0
@@ -9881,7 +9884,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
             if (calendlyAcct) {
                 try {
                     const calResult = await addCalendarEvent(calendlyAcct, appt, ownerEmail, db);
-                    if (calResult?.eventId) await apptDocRef.update({ calendlyEvents: [{ eventId: calResult.eventId, inviteeUri: calResult.inviteeUri || null }] });
+                    if (calResult?.eventId) await apptDocRef.update({ calendlyEvents: [{ eventId: calResult.eventId, inviteeUri: calResult.inviteeUri || null, accountId: calResult.accountId || null }] });
                 } catch (e) { console.error('[Chat/Calendar]', e.message); }
             }
 
@@ -10544,15 +10547,20 @@ async function handleCalendlyCallback(req, res) {
         if (!usable.length) return back('calendly_error', 'no_active_event_type');
 
         const db       = getDb();
-        const secrets  = await getUserSecrets(db, email);
-        const previous = secrets?.integrations?.calendly;
-        // Keep the owner's previous event type on reconnect if it still exists, otherwise pick the one closest to 30 min.
+        // Also migrates a pre-multi-account connection into the new structure.
+        const state0   = await loadCalendlyState(db, email);
+        const accountId = calendlyAccountId(me.uri);
+        const previous  = state0.accounts.find(a => a.accountId === accountId);
+
+        if (!previous && state0.accounts.length >= MAX_CALENDLY_ACCOUNTS) return back('calendly_error', 'account_limit_reached');
+
+        // Reconnecting an account keeps its event type if it still exists, otherwise pick the one closest to 30 min.
         let chosen = usable.find(t => t.uri === previous?.eventTypeUri);
         if (!chosen) chosen = [...usable].sort((a, b) => Math.abs((a.duration || 30) - 30) - Math.abs((b.duration || 30) - 30))[0];
 
-        await setUserSecrets(db, email, {
-            integrations: {
-                calendly: {
+        const integrationsPatch = {
+            calendlyAccounts: {
+                [accountId]: {
                     connected:       true,
                     access_token:    tokens.access_token,
                     refresh_token:   tokens.refresh_token || null,
@@ -10566,15 +10574,20 @@ async function handleCalendlyCallback(req, res) {
                     eventTypeUri:    chosen.uri,
                     eventTypeName:   chosen.name || null,
                     durationMinutes: chosen.duration || 30,
-                    connectedAt:     new Date().toISOString(),
+                    connectedAt:     previous?.connectedAt || new Date().toISOString(),
                 },
             },
-        });
+        };
+        // The first account becomes the default.
+        if (!state0.accounts.length) integrationsPatch.calendlyPrimaryId = accountId;
+
+        await setUserSecrets(db, email, { integrations: integrationsPatch });
         await db.collection('users').doc(email).set({
             integrations: { calendly: publicIntegrationFlag(true) },
         }, { merge: true });
 
-        return res.redirect(302, `${appUrl}?calendly_connected=1`);
+        const label = me.email || me.name || '';
+        return res.redirect(302, `${appUrl}?calendly_connected=1&calendly_account=${encodeURIComponent(label)}`);
     } catch (err) {
         console.error('[OAuth/Calendly]', err.message);
         return res.status(500).send(`Server error: ${err.message}`);
@@ -10587,15 +10600,30 @@ async function handleCalendlyStatus(req, res) {
     const auth = await requireAuth(req, res, { matches: [userEmail] });
     if (!auth) return;
     try {
-        const c = (await getUserSecrets(getDb(), userEmail))?.integrations?.calendly;
-        if (!c?.connected) return res.json({ success: true, connected: false });
+        const { accounts } = await loadCalendlyState(getDb(), userEmail);
+        if (!accounts.length) return res.json({ success: true, connected: false, accounts: [], maxAccounts: MAX_CALENDLY_ACCOUNTS });
+        const primary = accounts[0];
         return res.json({
             success:         true,
             connected:       true,
-            accountLabel:    c.email || c.name || 'Connected',
-            eventTypeName:   c.eventTypeName || null,
-            durationMinutes: c.durationMinutes || null,
-            schedulingUrl:   c.schedulingUrl || null,
+            maxAccounts:     MAX_CALENDLY_ACCOUNTS,
+            // Legacy fields (default account) so older clients keep working.
+            accountLabel:    primary.email || primary.name || 'Connected',
+            eventTypeName:   primary.eventTypeName || null,
+            durationMinutes: primary.durationMinutes || null,
+            schedulingUrl:   primary.schedulingUrl || null,
+            accounts: accounts.map((a, i) => ({
+                id:              a.accountId,
+                email:           a.email || null,
+                name:            a.name || null,
+                label:           a.email || a.name || 'Calendly account',
+                eventTypeName:   a.eventTypeName || null,
+                durationMinutes: a.durationMinutes || null,
+                schedulingUrl:   a.schedulingUrl || null,
+                timezone:        a.timezone || null,
+                connectedAt:     a.connectedAt || null,
+                isPrimary:       i === 0,
+            })),
         });
     } catch (err) {
         console.error('[CalendlyStatus]', err.message);
@@ -10603,9 +10631,32 @@ async function handleCalendlyStatus(req, res) {
     }
 }
 
+// POST /api/integrations/calendly-primary  { userEmail, accountId }
+async function handleCalendlyPrimary(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const { userEmail, accountId } = req.body || {};
+    if (!userEmail || !accountId) return res.status(400).json({ success: false, message: 'Missing userEmail or accountId.' });
+
+    const auth = await requireAuth(req, res, { matches: [userEmail], ownerOnly: true });
+    if (!auth) return;
+
+    try {
+        const db = getDb();
+        const { accounts } = await loadCalendlyState(db, userEmail);
+        if (!accounts.some(a => a.accountId === accountId))
+            return res.status(404).json({ success: false, message: 'That Calendly account is not connected.' });
+        await setUserSecrets(db, userEmail, { integrations: { calendlyPrimaryId: accountId } });
+        return res.json({ success: true });
+    } catch (err) {
+        console.error('[CalendlyPrimary]', err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+}
+
+// POST /api/disconnect-calendly  { userEmail, accountId? }  — without accountId every account is disconnected.
 async function handleDisconnectCalendly(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { userEmail } = req.body || {};
+    const { userEmail, accountId } = req.body || {};
     if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
 
     const auth = await requireAuth(req, res, { matches: [userEmail], ownerOnly: true });
@@ -10613,10 +10664,14 @@ async function handleDisconnectCalendly(req, res) {
 
     try {
         const db = getDb();
-        const c  = (await getUserSecrets(db, userEmail))?.integrations?.calendly;
+        const { accounts } = await loadCalendlyState(db, userEmail);
+        const targets = accountId ? accounts.filter(a => a.accountId === accountId) : accounts;
+        if (accountId && !targets.length)
+            return res.status(404).json({ success: false, message: 'That Calendly account is not connected.' });
 
-        // Best-effort: revoke the token on Calendly's side too.
-        if (c?.refresh_token || c?.access_token) {
+        // Best-effort: revoke the tokens on Calendly's side too.
+        for (const c of targets) {
+            if (!(c.refresh_token || c.access_token)) continue;
             try {
                 await fetch(`${CALENDLY_AUTH}/oauth/revoke`, {
                     method:  'POST',
@@ -10626,12 +10681,21 @@ async function handleDisconnectCalendly(req, res) {
             } catch (e) { console.warn('[DisconnectCalendly/revoke]', e.message); }
         }
 
-        await setUserSecrets(db, userEmail, { integrations: { calendly: null } });
+        const remaining = accounts.filter(a => !targets.includes(a));
+        const patch = { calendly: null }; // clears any pre-multi-account leftovers
+        if (accountId) {
+            patch.calendlyAccounts  = { [accountId]: admin.firestore.FieldValue.delete() };
+            patch.calendlyPrimaryId = remaining[0]?.accountId || null;   // list is default-first, so this keeps the default
+        } else {
+            patch.calendlyAccounts  = null;
+            patch.calendlyPrimaryId = null;
+        }
+        await setUserSecrets(db, userEmail, { integrations: patch });
         await db.collection('users').doc(userEmail).set({
-            integrations: { calendly: publicIntegrationFlag(false) },
+            integrations: { calendly: publicIntegrationFlag(remaining.length > 0) },
         }, { merge: true });
 
-        return res.json({ success: true, message: 'Calendly disconnected.' });
+        return res.json({ success: true, message: accountId ? 'Calendly account disconnected.' : 'Calendly disconnected.', remaining: remaining.length });
     } catch (err) {
         console.error('[DisconnectCalendly]', err.message);
         return res.status(500).json({ success: false, message: err.message });
@@ -12529,10 +12593,53 @@ function zonedLocalToUTC(localStr, tz) {
     return new Date(naive.getTime() - (repr - naive.getTime()));
 }
 
-async function getCalendlyAccount(db, ownerEmail) {
+// ── Multi-account storage ───────────────────────────────────────────────────
+// user_secrets/{owner}.integrations.calendlyAccounts = { [accountId]: { …tokens, userUri, email, eventType… } }
+// user_secrets/{owner}.integrations.calendlyPrimaryId = default account (used first for bookings)
+// The old single-account field integrations.calendly is migrated automatically on first read.
+const MAX_CALENDLY_ACCOUNTS = 5;
+const calendlyAccountId = (userUri) => crypto.createHash('sha1').update(String(userUri)).digest('hex').slice(0, 16);
+
+// Returns { accounts: [...default first], primaryId }. Each account carries its in-memory `accountId`.
+async function loadCalendlyState(db, ownerEmail) {
+    if (!ownerEmail) return { accounts: [], primaryId: null };
+    const integ = (await getUserSecrets(db, ownerEmail))?.integrations || {};
+    const map = (integ.calendlyAccounts && typeof integ.calendlyAccounts === 'object') ? { ...integ.calendlyAccounts } : {};
+    let primaryId = integ.calendlyPrimaryId || null;
+
+    const legacy = integ.calendly;
+    if (legacy?.connected && legacy.userUri) {
+        const lid = calendlyAccountId(legacy.userUri);
+        if (!map[lid]) map[lid] = legacy;
+        if (!primaryId || !map[primaryId]) primaryId = lid;
+        try {
+            await setUserSecrets(db, ownerEmail, {
+                integrations: { calendlyAccounts: { [lid]: map[lid] }, calendlyPrimaryId: primaryId, calendly: null },
+            });
+        } catch (e) { console.error('[Calendly/Migrate]', e.message); }
+    }
+
+    const accounts = Object.entries(map)
+        .filter(([, v]) => v && v.connected && v.eventTypeUri)
+        .map(([id, v]) => ({ ...v, accountId: id }))
+        .sort((a, b) => {
+            if (a.accountId === primaryId) return -1;
+            if (b.accountId === primaryId) return 1;
+            return String(a.connectedAt || '').localeCompare(String(b.connectedAt || ''));
+        });
+    return { accounts, primaryId: accounts[0]?.accountId || null };
+}
+
+async function getCalendlyAccounts(db, ownerEmail) {
+    return (await loadCalendlyState(db, ownerEmail)).accounts;
+}
+
+// The default account, or a specific one when accountId is given.
+async function getCalendlyAccount(db, ownerEmail, accountId = null) {
     if (!ownerEmail) return null;
-    const c = (await getUserSecrets(db, ownerEmail))?.integrations?.calendly;
-    return (c?.connected && c.eventTypeUri) ? c : null;
+    const accounts = await getCalendlyAccounts(db, ownerEmail);
+    if (!accounts.length) return null;
+    return (accountId && accounts.find(a => a.accountId === accountId)) || accounts[0];
 }
 
 async function refreshCalendlyToken(account, ownerEmail, db) {
@@ -12554,7 +12661,12 @@ async function refreshCalendlyToken(account, ownerEmail, db) {
                 expiry_date:   new Date(Date.now() + (t.expires_in || 7200) * 1000).toISOString(),
             };
             Object.assign(account, patch);
-            try { await setUserSecrets(db, ownerEmail, { integrations: { calendly: patch } }); }
+            try {
+                const integ = account.accountId
+                    ? { calendlyAccounts: { [account.accountId]: patch } }
+                    : { calendly: patch };
+                await setUserSecrets(db, ownerEmail, { integrations: integ });
+            }
             catch (e) { console.error('[Calendly/Refresh/persist]', e.message); }
         } else {
             console.error('[Calendly/Refresh]', t.error_description || t.error || r.status);
@@ -12574,14 +12686,24 @@ async function cancelCalendlyEvent(accessToken, eventId) {
     }
 }
 
+// An event belongs to the account that booked it (ev.accountId). Older events without one belong to the default account.
+function calendlyAccountForEvent(accounts, ev) {
+    return ev?.accountId ? (accounts.find(a => a.accountId === ev.accountId) || null) : (accounts[0] || null);
+}
+
 async function deleteCalendarEventsForAppt(db, ownerEmail, appt) {
     if (!ownerEmail) return;
     const events = appt?.calendlyEvents || [];
     if (!events.length) return;
-    const acct = await getCalendlyAccount(db, ownerEmail);
-    if (!acct) return;
-    const token = await refreshCalendlyToken(acct, ownerEmail, db);
-    for (const ev of events) if (ev?.eventId) await cancelCalendlyEvent(token, ev.eventId);
+    const accounts = await getCalendlyAccounts(db, ownerEmail);
+    if (!accounts.length) return;
+    for (const ev of events) {
+        if (!ev?.eventId) continue;
+        const acct = calendlyAccountForEvent(accounts, ev);
+        if (!acct) continue; // that account was disconnected
+        const token = await refreshCalendlyToken(acct, ownerEmail, db);
+        await cancelCalendlyEvent(token, ev.eventId);
+    }
 }
 
 // Calendly has no "move booking" call: book the new time first, then cancel the old one.
@@ -12590,18 +12712,36 @@ async function updateCalendarEventsForAppt(db, ownerEmail, appt) {
     if (!ownerEmail) return null;
     const old = appt?.calendlyEvents || [];
     if (!old.length) return null;
-    const acct = await getCalendlyAccount(db, ownerEmail);
-    if (!acct) return null;
+    const accounts = await getCalendlyAccounts(db, ownerEmail);
+    if (!accounts.length) return null;
+    const acct = calendlyAccountForEvent(accounts, old[0]) || accounts[0];
     try {
         const created = await addCalendarEvent(acct, appt, ownerEmail, db);
         if (!created?.eventId) return null;
-        const token = await refreshCalendlyToken(acct, ownerEmail, db);
-        for (const ev of old) if (ev?.eventId) await cancelCalendlyEvent(token, ev.eventId);
-        return [{ eventId: created.eventId, inviteeUri: created.inviteeUri || null }];
+        for (const ev of old) {
+            if (!ev?.eventId) continue;
+            const evAcct = calendlyAccountForEvent(accounts, ev);
+            if (!evAcct) continue;
+            const token = await refreshCalendlyToken(evAcct, ownerEmail, db);
+            await cancelCalendlyEvent(token, ev.eventId);
+        }
+        return [{ eventId: created.eventId, inviteeUri: created.inviteeUri || null, accountId: acct.accountId || null }];
     } catch (e) {
         console.error('[Calendly/Update]', e.message);
         return null;
     }
+}
+
+// Tries the default account first, then the others. Returns the first account that is free at that time,
+// or (when none is) a merged list of up to 3 alternative times.
+async function findAvailableCalendlyAccount(accounts, dateISO, timeStr, ownerEmail, db) {
+    const suggestions = [];
+    for (const acct of accounts) {
+        const r = await checkCalendarAvailability(acct, dateISO, timeStr, ownerEmail, db);
+        if (r.available) return { available: true, account: acct, suggestedTimes: [] };
+        for (const t of (r.suggestedTimes || [])) if (!suggestions.includes(t)) suggestions.push(t);
+    }
+    return { available: false, account: null, suggestedTimes: suggestions.slice(0, 3) };
 }
 
 async function checkCalendarAvailability(account, dateISO, timeStr, ownerEmail, db) {
@@ -12672,7 +12812,7 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
         const inv = data?.resource;
         const eventId = String(inv?.event || '').split('/').filter(Boolean).pop();
         if (!eventId) { console.error('[Calendly] Booking response had no event id.'); return null; }
-        return { eventId, inviteeUri: inv.uri || null, eventLink: inv.reschedule_url || null };
+        return { eventId, inviteeUri: inv.uri || null, eventLink: inv.reschedule_url || null, accountId: account.accountId || null };
     } catch (e) {
         console.error('[Calendly] Booking error:', e.status || '', e.message);
         return null;
