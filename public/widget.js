@@ -346,6 +346,47 @@
         }
         .cc-system-note { align-self: center; font-size: 11.5px; color: #64748b; font-weight: 700; padding: 5px 14px; background: #e8edf3; border-radius: 100px; }
 
+        /* ── Interactive booking calendar (Calendly times) ── */
+        .cc-cal { width: 100%; max-width: 330px; margin-top: 8px; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; box-shadow: 0 6px 20px -8px rgba(15,23,42,.12); overflow: hidden; font-size: 13px; color: #0f172a; animation: ccFadeIn .35s cubic-bezier(0.16,1,0.3,1) forwards; }
+        .cc-cal-head { padding: 13px 15px 10px; border-bottom: 1px solid #f1f5f9; }
+        .cc-cal-title { font-weight: 800; font-size: 14px; line-height: 1.3; }
+        .cc-cal-sub { display: flex; align-items: center; gap: 5px; margin-top: 3px; font-size: 11.5px; color: #64748b; font-weight: 600; }
+        .cc-cal-sub svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+        .cc-cal-stage { display: grid; padding: 10px 12px 6px; }
+        .cc-cal-pane { grid-area: 1 / 1; transition: opacity .26s ease, transform .3s cubic-bezier(0.16,1,0.3,1), visibility 0s linear 0s; }
+        .cc-cal-pane.cc-off { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .2s ease, transform .3s cubic-bezier(0.16,1,0.3,1), visibility 0s linear .3s; }
+        .cc-cal-pane.cc-off.cc-left { transform: translateX(-26px); }
+        .cc-cal-pane.cc-off.cc-right { transform: translateX(26px); }
+        .cc-cal-nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+        .cc-cal-month { font-weight: 800; font-size: 13.5px; }
+        .cc-cal-navbtn { width: 28px; height: 28px; border-radius: 50%; border: none; background: transparent; color: #334155; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: background .15s; }
+        .cc-cal-navbtn:hover:not(:disabled) { background: #f1f5f9; }
+        .cc-cal-navbtn:disabled { opacity: .3; cursor: default; }
+        .cc-cal-navbtn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+        .cc-cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
+        .cc-cal-dow { font-size: 10px; font-weight: 800; color: #94a3b8; letter-spacing: .04em; padding: 4px 0; text-transform: uppercase; }
+        .cc-cal-day { aspect-ratio: 1 / 1; border: none; border-radius: 50%; background: transparent; font: inherit; font-size: 12.5px; font-weight: 600; color: #cbd5e1; cursor: default; position: relative; display: flex; align-items: center; justify-content: center; padding: 0; }
+        .cc-cal-day.cc-avail { background: ${themeColor}14; color: ${themeColor}; font-weight: 800; cursor: pointer; transition: transform .15s, background .15s, color .15s; }
+        .cc-cal-day.cc-avail:hover { background: ${themeColor}; color: #fff; transform: scale(1.08); }
+        .cc-cal-day.cc-today::after { content: ''; position: absolute; bottom: 4px; left: 50%; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: currentColor; opacity: .7; }
+        .cc-cal-day:focus-visible, .cc-cal-slot:focus-visible, .cc-cal-back:focus-visible, .cc-cal-navbtn:focus-visible { outline: 2px solid ${themeColor}; outline-offset: 2px; }
+        .cc-cal-back { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: #475569; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; padding: 4px 6px 4px 2px; border-radius: 8px; }
+        .cc-cal-back:hover { background: #f1f5f9; }
+        .cc-cal-back svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+        .cc-cal-daytitle { font-weight: 800; font-size: 13.5px; margin: 4px 2px 8px; }
+        .cc-cal-daytitle small { display: block; font-size: 11px; color: #64748b; font-weight: 600; margin-top: 1px; }
+        .cc-cal-slots { display: flex; flex-direction: column; gap: 7px; max-height: 214px; overflow-y: auto; padding: 2px 3px 4px 1px; scrollbar-width: thin; }
+        .cc-cal-slot { display: block; text-align: center; padding: 10px 12px; border: 1.5px solid ${themeColor}55; border-radius: 10px; color: ${themeColor}; font-weight: 800; font-size: 13px; text-decoration: none; background: #fff; transition: background .15s, color .15s, border-color .15s, transform .15s; }
+        .cc-cal-slot:hover { background: ${themeColor}; border-color: ${themeColor}; color: #fff; transform: translateY(-1px); }
+        .cc-cal-slot.cc-chosen { background: ${themeColor}; border-color: ${themeColor}; color: #fff; }
+        .cc-cal-note { min-height: 16px; padding: 0 15px; font-size: 11.5px; font-weight: 700; color: ${themeColor}; }
+        .cc-cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 15px 12px; font-size: 11px; color: #64748b; font-weight: 600; border-top: 1px solid #f1f5f9; margin-top: 6px; }
+        .cc-cal-tz { display: flex; align-items: center; gap: 5px; min-width: 0; }
+        .cc-cal-tz span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .cc-cal-tz svg { width: 12px; height: 12px; flex-shrink: 0; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+        .cc-cal-foot a { color: ${themeColor}; font-weight: 800; text-decoration: none; white-space: nowrap; }
+        .cc-cal-foot a:hover { text-decoration: underline; }
+        @media (prefers-reduced-motion: reduce) { .cc-cal, .cc-cal-pane { animation: none !important; transition: none !important; } }
         .cc-meta-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; padding: 0 4px; }
         .cc-user .cc-meta-row { flex-direction: row-reverse; }
         .cc-meta { font-size: 10.5px; color: #94a3b8; font-weight: 600; }
@@ -953,11 +994,159 @@
         flag: `<svg viewBox="0 0 24 24"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path><line x1="4" y1="22" x2="4" y2="15"></line></svg>`
     };
 
+    // ── Interactive booking calendar ─────────────────────────────────────────
+    // The backend sends { tz, eventName, durationMinutes, fullCalendarUrl, days:[{date,label,slots:[{time,url}]}] }.
+    // Step 1: month grid (days with open times are highlighted). Step 2: the times of the chosen day.
+    // Picking a time opens Calendly's own booking page for that time in a new tab.
+    function buildCalendar(cal) {
+        const mk = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; };
+        const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
+        const safeUrl = (u) => (/^https:\/\//i.test(String(u || '')) ? String(u) : null);
+
+        const days = (cal && Array.isArray(cal.days) ? cal.days : []).filter(d =>
+            d && /^\d{4}-\d{2}-\d{2}$/.test(d.date) && Array.isArray(d.slots) && d.slots.some(s => safeUrl(s && s.url)));
+        if (!days.length) return null;
+        const byDate = {};
+        days.forEach(d => { byDate[d.date] = d; });
+
+        let todayKey = '';
+        try { todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: cal.tz || undefined }).format(new Date()); }
+        catch (e) { todayKey = new Date().toISOString().slice(0, 10); }
+
+        const first = days[0].date, last = days[days.length - 1].date;
+        const ym = (k) => ({ y: +k.slice(0, 4), m: +k.slice(5, 7) - 1 });
+        const minYM = ym(first), maxYM = ym(last);
+        let view = { ...minYM };
+        const idx = (v) => v.y * 12 + v.m;
+
+        const root = mk('div', 'cc-cal');
+        root.setAttribute('role', 'group');
+        root.setAttribute('aria-label', 'Choose a date and time');
+
+        // header
+        const head = mk('div', 'cc-cal-head');
+        head.appendChild(mk('div', 'cc-cal-title', cal.eventName ? String(cal.eventName) : 'Select a date & time'));
+        const sub = mk('div', 'cc-cal-sub');
+        sub.innerHTML = svg('<circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 14"></polyline>');
+        sub.appendChild(mk('span', '', `${cal.durationMinutes || 30} min · Select a date & time`));
+        head.appendChild(sub);
+        root.appendChild(head);
+
+        const stage = mk('div', 'cc-cal-stage');
+        const datePane = mk('div', 'cc-cal-pane cc-left');
+        const timePane = mk('div', 'cc-cal-pane cc-off cc-right');
+        timePane.setAttribute('aria-hidden', 'true');
+        stage.appendChild(datePane); stage.appendChild(timePane);
+        root.appendChild(stage);
+
+        const note = mk('div', 'cc-cal-note');
+        note.setAttribute('aria-live', 'polite');
+        root.appendChild(note);
+
+        // footer
+        const foot = mk('div', 'cc-cal-foot');
+        const tzEl = mk('div', 'cc-cal-tz');
+        tzEl.innerHTML = svg('<circle cx="12" cy="12" r="9"></circle><path d="M3 12h18"></path><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z"></path>');
+        tzEl.appendChild(mk('span', '', String(cal.tz || '').replace(/_/g, ' ')));
+        foot.appendChild(tzEl);
+        const full = safeUrl(cal.fullCalendarUrl);
+        if (full) {
+            const a = mk('a', '', 'Open full calendar');
+            a.href = full; a.target = '_blank'; a.rel = 'noopener noreferrer';
+            foot.appendChild(a);
+        }
+        root.appendChild(foot);
+
+        function renderDates() {
+            datePane.innerHTML = '';
+            const nav = mk('div', 'cc-cal-nav');
+            const prev = mk('button', 'cc-cal-navbtn'); prev.type = 'button'; prev.setAttribute('aria-label', 'Previous month');
+            prev.innerHTML = svg('<polyline points="15 18 9 12 15 6"></polyline>');
+            const next = mk('button', 'cc-cal-navbtn'); next.type = 'button'; next.setAttribute('aria-label', 'Next month');
+            next.innerHTML = svg('<polyline points="9 18 15 12 9 6"></polyline>');
+            prev.disabled = idx(view) <= idx(minYM);
+            next.disabled = idx(view) >= idx(maxYM);
+            prev.onclick = () => { view = { y: view.m === 0 ? view.y - 1 : view.y, m: (view.m + 11) % 12 }; renderDates(); };
+            next.onclick = () => { view = { y: view.m === 11 ? view.y + 1 : view.y, m: (view.m + 1) % 12 }; renderDates(); };
+            nav.appendChild(prev);
+            nav.appendChild(mk('div', 'cc-cal-month', new Date(Date.UTC(view.y, view.m, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })));
+            nav.appendChild(next);
+            datePane.appendChild(nav);
+
+            const grid = mk('div', 'cc-cal-grid');
+            ['S', 'M', 'T', 'W', 'T', 'F', 'S'].forEach(d => grid.appendChild(mk('div', 'cc-cal-dow', d)));
+            const lead = new Date(Date.UTC(view.y, view.m, 1)).getUTCDay();
+            const count = new Date(Date.UTC(view.y, view.m + 1, 0)).getUTCDate();
+            for (let i = 0; i < lead; i++) grid.appendChild(mk('div'));
+            for (let d = 1; d <= count; d++) {
+                const key = `${view.y}-${String(view.m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+                const btn = mk('button', 'cc-cal-day', String(d)); btn.type = 'button';
+                if (key === todayKey) btn.classList.add('cc-today');
+                if (byDate[key]) {
+                    btn.classList.add('cc-avail');
+                    btn.setAttribute('aria-label', `${byDate[key].label || key}, ${byDate[key].slots.length} times available`);
+                    btn.onclick = () => showTimes(key);
+                } else {
+                    btn.disabled = true; btn.tabIndex = -1;
+                    btn.setAttribute('aria-label', `${key}, unavailable`);
+                }
+                grid.appendChild(btn);
+            }
+            datePane.appendChild(grid);
+        }
+
+        function showTimes(key) {
+            const day = byDate[key];
+            timePane.innerHTML = '';
+            note.textContent = '';
+            const back = mk('button', 'cc-cal-back'); back.type = 'button';
+            back.innerHTML = svg('<polyline points="15 18 9 12 15 6"></polyline>');
+            back.appendChild(document.createTextNode('Back'));
+            back.onclick = showDates;
+            timePane.appendChild(back);
+
+            const title = mk('div', 'cc-cal-daytitle', day.label || key);
+            title.appendChild(mk('small', '', `${day.slots.length} time${day.slots.length === 1 ? '' : 's'} available`));
+            timePane.appendChild(title);
+
+            const list = mk('div', 'cc-cal-slots');
+            day.slots.forEach(s => {
+                const url = safeUrl(s.url);
+                if (!url) return;
+                const a = mk('a', 'cc-cal-slot', s.time);
+                a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+                a.addEventListener('click', () => {
+                    list.querySelectorAll('.cc-chosen').forEach(n => n.classList.remove('cc-chosen'));
+                    a.classList.add('cc-chosen');
+                    note.textContent = `Opening Calendly for ${day.label || key} at ${s.time} — finish booking there.`;
+                });
+                list.appendChild(a);
+            });
+            timePane.appendChild(list);
+
+            datePane.classList.add('cc-off'); datePane.setAttribute('aria-hidden', 'true');
+            timePane.classList.remove('cc-off'); timePane.setAttribute('aria-hidden', 'false');
+            const firstSlot = list.querySelector('.cc-cal-slot');
+            if (firstSlot) setTimeout(() => { try { firstSlot.focus({ preventScroll: true }); } catch (e) {} }, 60);
+        }
+
+        function showDates() {
+            note.textContent = '';
+            timePane.classList.add('cc-off'); timePane.setAttribute('aria-hidden', 'true');
+            datePane.classList.remove('cc-off'); datePane.setAttribute('aria-hidden', 'false');
+        }
+
+        renderDates();
+        return root;
+    }
+
     function appendMsg(text, isUser, opts) {
         opts = opts || {};
 
         if (!opts.noSave) {
-            savedMessages.push({ k: isUser ? 'user' : (opts.isAgent ? 'agent' : 'bot'), text: String(text || '') });
+            const rec = { k: isUser ? 'user' : (opts.isAgent ? 'agent' : 'bot'), text: String(text || '') };
+            if (!isUser && opts.cal) rec.cal = opts.cal;
+            savedMessages.push(rec);
         }
 
         const container = document.createElement('div');
@@ -1053,6 +1242,7 @@
             const bodyWrap = document.createElement('div');
             bodyWrap.className = 'cc-agent-body';
             bodyWrap.appendChild(bubbleEl);
+            if (opts.cal) { const calEl = buildCalendar(opts.cal); if (calEl) bodyWrap.appendChild(calEl); }
             bodyWrap.appendChild(metaRow);
             container.appendChild(bodyWrap);
         }
@@ -1077,7 +1267,7 @@
         chatBox.querySelectorAll('.cc-bubble-container, .cc-widget-row, .cc-system-note').forEach(n => n.remove());
     }
     function renderSaved(m) {
-        appendMsg(m.text, m.k === 'user', { noSave: true, isAgent: m.k === 'agent', noRegenerate: true, noReport: m.k !== 'bot' });
+        appendMsg(m.text, m.k === 'user', { noSave: true, isAgent: m.k === 'agent', noRegenerate: true, noReport: m.k !== 'bot', cal: m.cal });
     }
     function closeMenu() { menuPanel.classList.remove('open'); }
     function renderMenu() {
@@ -1458,11 +1648,16 @@
     // The backend answers with newline-delimited JSON when asked for stream:true:
     //   {"type":"status","caption":"Searching the web…"} … {"type":"final", …reply payload…}
     // Errors / rate limits (plain JSON) and older backends are handled transparently.
+    // The visitor's own time zone, so booking times show in their local time instead of the calendar owner's.
+    function customerTimezone() {
+        try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { return ''; }
+    }
+
     async function requestChat(payload, onStatus) {
         const r = await fetch('https://comex-backend.vercel.app/api/chat', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...payload, stream: true })
+            body: JSON.stringify({ ...payload, stream: true, calendarWidget: true, timezone: customerTimezone() })
         });
         const ct = r.headers.get('content-type') || '';
         if (!ct.includes('ndjson') || !r.body || !r.body.getReader) {
@@ -1515,13 +1710,15 @@
             const data = res.data || {};
             const reply = data.answer || data.reply || "Sorry, I couldn't process that.";
             bubbleEl.innerHTML = parseMarkdown(reply);
+            const oldCal = container.querySelector('.cc-cal'); if (oldCal) oldCal.remove();
+            if (data.calendar) { const calEl = buildCalendar(data.calendar); if (calEl) bubbleEl.insertAdjacentElement('afterend', calEl); }
             if (chatHistory.length && chatHistory[chatHistory.length - 1].role === 'assistant') {
                 chatHistory[chatHistory.length - 1].content = reply;
             } else {
                 chatHistory.push({ role: 'assistant', content: reply });
             }
             for (let i = savedMessages.length - 1; i >= 0; i--) {
-                if (savedMessages[i].k === 'bot') { savedMessages[i].text = reply; break; }
+                if (savedMessages[i].k === 'bot') { savedMessages[i].text = reply; if (data.calendar) savedMessages[i].cal = data.calendar; else delete savedMessages[i].cal; break; }
             }
             saveSession();
         } catch (err) {
@@ -1753,7 +1950,7 @@
                 }
                 appendWidget(matchedWidget.def, matchedWidget.ctx);
             } else {
-                appendMsg(reply, false);
+                appendMsg(reply, false, { cal: data.calendar || null });
             }
             chatHistory.push({ role: 'assistant', content: reply });
             saveSession();
