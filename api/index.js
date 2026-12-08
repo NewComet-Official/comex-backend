@@ -6073,7 +6073,7 @@ async function handleEnterpriseStart(req, res) {
             return res.json({ success: true, alreadyActive: true });
         }
 
-        const appUrl = process.env.APP_URL || `https://${req.headers.host}`;
+        const appUrl = String(process.env.APP_URL || 'https://meboragents.com').replace(/\/$/, '');
         const r = await fetch('https://api.whop.com/api/v1/checkout_configurations', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${whopApiKey}` },
@@ -6410,7 +6410,7 @@ async function handlePlanCheckout(req, res) {
             return res.json({ success: true, alreadyActive: true });
         }
 
-        const appUrl = String(process.env.APP_URL || `https://${req.headers.host}`).replace(/\/$/, '');
+        const appUrl = String(process.env.APP_URL || 'https://meboragents.com').replace(/\/$/, '');
         const r = await fetch('https://api.whop.com/api/v1/checkout_configurations', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${whopApiKey}` },
