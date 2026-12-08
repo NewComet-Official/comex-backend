@@ -721,7 +721,7 @@ async function buildUsageSnapshot(db, requesterEmail) {
                 credits: credits.used,
             }),
             billingStatus: ctx.ownerProfile?.entitlement?.billingStatus || 'ok',
-            billed: isPayg,   // false = promo / non-card account: shown as an estimate, never charged
+            billed: isPayg,   // false = non-card account: shown as an estimate, never charged
         };
     }
 
@@ -3057,7 +3057,6 @@ export default async function handler(req, res) {
     if (path === '/api/widget/generate')          return handleWidgetGenerate(req, res);
     if (path === '/api/config')                   return handleConfig(req, res);
     if (path === '/api/models')                   return handleModels(req, res);
-    if (path === '/api/promo/validate')           return handlePromoValidate(req, res);
     if (path.startsWith('/api/telegram/webhook/')) return handleTelegramWebhook(req, res, path);
     if (path === '/api/webhooks/whop')            return handleWhopWebhook(req, res);
     if (path === '/api/email/poll-worker')        return handleEmailPollWorker(req, res);
@@ -3102,6 +3101,7 @@ export default async function handler(req, res) {
     if (path === '/api/plan/usage')               return handlePlanUsage(req, res);
     if (path === '/api/plan/features')            return handlePlanFeatures(req, res);
     if (path === '/api/plan/select')              return handlePlanSelect(req, res);
+    if (path === '/api/plan/checkout')            return handlePlanCheckout(req, res);
     if (path === '/api/plan/can-create-agent')    return handleCanCreateAgent(req, res);
     if (path === '/api/enterprise/start')           return handleEnterpriseStart(req, res);
     if (path === '/api/cron/enterprise-billing')    return handleEnterpriseBillingCron(req, res);
@@ -5988,17 +5988,6 @@ async function handlePlanSelect(req, res) {
             return res.json({ success: true, entitlement: data.entitlement, limits: resolvePlanLimits(data) });
         }
 
-        const promoSnap = await db.collection('promo_codes')
-            .where('planKey', '==', planKey)
-            .where('redeemedBy', 'array-contains', email)
-            .limit(1)
-            .get();
-
-        if (!promoSnap.empty) {
-            const ent = await writeEntitlement(db, email, planKey, 'promo', null, { promoCode: promoSnap.docs[0].id });
-            return res.json({ success: true, entitlement: ent, limits: resolvePlanLimits({ entitlement: ent }) });
-        }
-
         return res.status(402).json({
             success: false,
             message: 'This plan requires an active subscription. Complete checkout to activate it.',
@@ -6161,7 +6150,6 @@ async function handleEnterpriseSetupSucceeded(db, event, res) {
         billingStartedAt: now,
     });
     await db.collection('users').doc(email).set({
-        planUnlockedByPromo: false,
         enterprise: { status: 'active', billingModel: 'payg', activatedAt: now },
     }, { merge: true });
     await reqSnap.ref.set({ status: 'completed', completedAt: now }, { merge: true });
@@ -6278,35 +6266,78 @@ async function handleEnterpriseBillingCron(req, res) {
     }
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// WHOP SUBSCRIPTIONS (Team / Team+)
+// Flow:  pricing page → POST /api/plan/checkout → Whop checkout (metadata carries
+//        the buyer's account email) → Whop webhook → writeEntitlement().
+// ════════════════════════════════════════════════════════════════════════════
+
+// Public Whop plan IDs (same ones the pricing page used to link to).
+// Override any of them with WHOP_PLAN_TEAM_MONTHLY, WHOP_PLAN_TEAM_ANNUAL,
+// WHOP_PLAN_TEAMPLUS_MONTHLY, WHOP_PLAN_TEAMPLUS_ANNUAL.
+const WHOP_DEFAULT_PLAN_IDS = {
+    team:     { monthly: 'plan_38BeSew1nhNU0', annual: 'plan_tMNWxS7STYno1' },
+    teamplus: { monthly: 'plan_PsAI2aM7q9pKX', annual: 'plan_DexQkGfFMLEwN' },
+};
+
+function whopPlanIdFor(tier, cycle) {
+    const envKey = `WHOP_PLAN_${String(tier).toUpperCase()}_${String(cycle).toUpperCase()}`;
+    return process.env[envKey] || WHOP_DEFAULT_PLAN_IDS[tier]?.[cycle] || null;
+}
+
 function whopPlanTierMap() {
     const map = {};
-    const pairs = [
-        [process.env.WHOP_PLAN_TEAM_MONTHLY,      'team'],
-        [process.env.WHOP_PLAN_TEAM_ANNUAL,       'team'],
-        [process.env.WHOP_PLAN_TEAMPLUS_MONTHLY,  'teamplus'],
-        [process.env.WHOP_PLAN_TEAMPLUS_ANNUAL,   'teamplus'],
-    ];
-    pairs.forEach(([id, tier]) => { if (id) map[id] = tier; });
+    for (const tier of ['team', 'teamplus']) {
+        for (const cycle of ['monthly', 'annual']) {
+            const id = whopPlanIdFor(tier, cycle);
+            if (id) map[id] = tier;
+        }
+    }
     return map;
 }
 
 // P0-5: never fall back to a privileged tier on ambiguity.
 function resolveWhopTier(data, metadata) {
     const map = whopPlanTierMap();
-    const planId = data?.plan_id || data?.plan?.id || null;
-    if (planId && map[planId]) return map[planId];
+    const candidates = [
+        data?.plan_id, data?.plan?.id,
+        data?.variant_id, data?.variant?.id,
+        data?.membership?.plan_id, data?.membership?.plan?.id,
+    ].filter(Boolean);
+    for (const id of candidates) if (map[id]) return map[id];
     // Enterprise is resolved from explicit, server-set metadata only.
     if (metadata?.tier && metadata.tier === 'enterprise') return 'enterprise';
     return null;
 }
 
 function resolveWhopEmail(data, metadata) {
-    return metadata?.owner_email ||
-           metadata?.comex_email ||
-           data?.user_email ||
-           data?.email ||
-           data?.user?.email ||
-           null;
+    const raw = metadata?.owner_email ||
+                metadata?.comex_email ||
+                data?.user?.email ||
+                data?.member?.user?.email ||
+                data?.member?.email ||
+                data?.customer?.email ||
+                data?.user_email ||
+                data?.email ||
+                null;
+    return raw ? String(raw).trim().toLowerCase() : null;
+}
+
+// Last-resort lookup when the webhook payload carries neither metadata nor an email.
+async function fetchWhopMembershipOwner(membershipId) {
+    const key = process.env.WHOP_API_KEY;
+    if (!key || !membershipId || !/^mem_/.test(String(membershipId))) return null;
+    try {
+        const r = await fetch(`https://api.whop.com/api/v1/memberships/${encodeURIComponent(membershipId)}`, {
+            headers: { 'Authorization': `Bearer ${key}` },
+        });
+        if (!r.ok) return null;
+        const m = await r.json();
+        return resolveWhopEmail(m, m?.metadata || {});
+    } catch (e) {
+        console.warn('[Whop/MembershipLookup]', e.message);
+        return null;
+    }
 }
 
 async function getRawBody(req) {
@@ -6318,6 +6349,101 @@ async function getRawBody(req) {
     });
 }
 
+// Whop signs webhooks with the Standard Webhooks scheme:
+//   headers  webhook-id, webhook-timestamp, webhook-signature ("v1,<base64>")
+//   HMAC-SHA256( key = the ws_… secret exactly as issued, msg = "<id>.<timestamp>.<raw body>" )
+// The older x-whop-signature (hex HMAC of the body) is still accepted for legacy webhooks.
+function verifyWhopSignature(req, rawBody, secret) {
+    const h = req.headers || {};
+    const id = h['webhook-id'], ts = h['webhook-timestamp'], sigHeader = h['webhook-signature'];
+
+    if (id && ts && sigHeader) {
+        const expected = crypto.createHmac('sha256', secret).update(`${id}.${ts}.`).update(rawBody).digest();
+        for (const entry of String(sigHeader).split(' ')) {
+            const [version, sig] = entry.split(',');
+            if (version !== 'v1' || !sig) continue;
+            const got = Buffer.from(sig, 'base64');
+            if (got.length === expected.length && crypto.timingSafeEqual(got, expected)) return { ok: true };
+        }
+        return { ok: false, reason: 'signature mismatch' };
+    }
+
+    const legacy = h['x-whop-signature'] || h['x-whop-signature-256'];
+    if (legacy) {
+        const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+        const got = String(legacy).replace(/^sha256=/, '');
+        const a = Buffer.from(got, 'hex'), b = Buffer.from(expected, 'hex');
+        if (a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b)) return { ok: true };
+        return { ok: false, reason: 'legacy signature mismatch' };
+    }
+    return { ok: false, reason: 'missing signature headers' };
+}
+
+// POST /api/plan/checkout  { email, planKey: 'team'|'teamplus', billingCycle: 'monthly'|'annual' }
+// Creates a Whop checkout tied to this account so the webhook can activate the right plan.
+async function handlePlanCheckout(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const { email, planKey, billingCycle } = req.body || {};
+    if (!email || !planKey) return res.status(400).json({ success: false, message: 'Missing email or planKey.' });
+    if (!['team', 'teamplus'].includes(planKey)) {
+        return res.status(400).json({ success: false, message: 'That plan cannot be bought through checkout.' });
+    }
+    const cycle = billingCycle === 'annual' ? 'annual' : 'monthly';
+
+    const auth = await requireAuth(req, res, { matches: [email], ownerOnly: true });
+    if (!auth) return;
+
+    const whopApiKey    = process.env.WHOP_API_KEY;
+    const whopCompanyId = process.env.WHOP_COMPANY_ID;
+    if (!whopApiKey || !whopCompanyId) {
+        return res.status(500).json({ success: false, message: 'Checkout is not configured yet. Set WHOP_API_KEY and WHOP_COMPANY_ID.' });
+    }
+    const planId = whopPlanIdFor(planKey, cycle);
+    if (!planId) return res.status(500).json({ success: false, message: 'No Whop plan is configured for that choice.' });
+
+    try {
+        const db = getDb();
+        const ownerEmail = String(email).trim().toLowerCase();
+        const snap = await db.collection('users').doc(ownerEmail).get();
+        const ent = snap.exists ? snap.data()?.entitlement : null;
+        if (ent?.tier === planKey && ent?.status === 'active' && ent?.source === 'whop') {
+            return res.json({ success: true, alreadyActive: true });
+        }
+
+        const appUrl = String(process.env.APP_URL || `https://${req.headers.host}`).replace(/\/$/, '');
+        const r = await fetch('https://api.whop.com/api/v1/checkout_configurations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${whopApiKey}` },
+            body: JSON.stringify({
+                company_id: whopCompanyId,
+                plan_id: planId,
+                metadata: { kind: 'plan_subscription', owner_email: ownerEmail, comex_email: ownerEmail, tier: planKey, billing_cycle: cycle },
+                redirect_url: `${appUrl}/dashboard?checkout=success&plan=${planKey}`,
+            }),
+        });
+        if (!r.ok) {
+            const errText = await r.text();
+            throw new Error(`Whop checkout failed (HTTP ${r.status}): ${errText.substring(0, 300)}`);
+        }
+        const data = await r.json();
+        let checkoutUrl = data.purchase_url;
+        if (checkoutUrl && !/^https?:\/\//i.test(checkoutUrl)) {
+            checkoutUrl = `https://whop.com${checkoutUrl.startsWith('/') ? '' : '/'}${checkoutUrl}`;
+        }
+        if (!checkoutUrl) throw new Error('Whop did not return a checkout URL.');
+
+        await db.collection('plan_checkouts').doc(ownerEmail).set({
+            ownerEmail, planKey, billingCycle: cycle, planId, status: 'pending',
+            whopCheckoutConfigId: data.id || null, createdAt: new Date().toISOString(),
+        }, { merge: true });
+
+        return res.json({ success: true, checkoutUrl });
+    } catch (err) {
+        console.error('[Plan/Checkout]', err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+}
+
 async function handleWhopWebhook(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
 
@@ -6327,56 +6453,42 @@ async function handleWhopWebhook(req, res) {
         return res.status(500).json({ success: false, message: 'Webhook secret not configured.' });
     }
 
-    let rawBody;
-    if (Buffer.isBuffer(req.rawBody)) {
-        rawBody = req.rawBody;
-    } else if (typeof req.rawBody === 'string') {
-        rawBody = Buffer.from(req.rawBody);
-    } else {
-        try {
-            rawBody = await getRawBody(req);
-        } catch {
-            rawBody = Buffer.from(JSON.stringify(req.body || {}));
-        }
-        if (!rawBody || rawBody.length === 0) {
-            rawBody = Buffer.from(JSON.stringify(req.body || {}));
-        }
+    const rawBody = await readSlackRawBody(req);   // generic raw-body reader (has a timeout fallback)
+    const sig = verifyWhopSignature(req, rawBody, webhookSecret);
+    if (!sig.ok) {
+        console.warn(`[Whop/Webhook] Rejected: ${sig.reason}.`);
+        return res.status(401).json({ success: false, message: 'Invalid signature.' });
     }
 
-    const signature = req.headers['x-whop-signature'] || req.headers['x-whop-signature-256'];
-    if (!signature) {
-        return res.status(401).json({ success: false, message: 'Missing signature.' });
-    }
-    try {
-        const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-        const sigBuf = Buffer.from(signature, 'hex');
-        const expBuf = Buffer.from(expected, 'hex');
-        if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-            console.warn('[Whop/Webhook] Signature mismatch — rejecting.');
-            return res.status(401).json({ success: false, message: 'Invalid signature.' });
-        }
-    } catch (e) {
-        console.warn('[Whop/Webhook] Signature check errored, rejecting to be safe:', e.message);
-        return res.status(401).json({ success: false, message: 'Signature verification failed.' });
-    }
+    let event;
+    try { event = JSON.parse(rawBody.toString('utf8')); } catch { event = null; }
+    if (!event || typeof event !== 'object') event = (req.body && typeof req.body === 'object') ? req.body : {};
 
-    const event    = req.body || {};
     const type     = event.type || event.action;
     const data     = event.data || {};
     const metadata = data.metadata || {};
+    let dedupeRef = null;
 
     try {
         const db = getDb();
         if (type === 'setup_intent.succeeded') return await handleEnterpriseSetupSucceeded(db, event, res);
-        const ownerEmail = resolveWhopEmail(data, metadata);
 
+        let ownerEmail = resolveWhopEmail(data, metadata);
+        const isMembershipEvent = String(type || '').startsWith('membership.');
+        const membershipId = isMembershipEvent ? (data.id || null) : (data.membership?.id || data.membership_id || null);
+
+        if (!ownerEmail && membershipId) ownerEmail = await fetchWhopMembershipOwner(membershipId);
         if (!ownerEmail) {
-            console.warn('[Whop/Webhook] Event missing owner email metadata, ignoring:', type);
-            return res.json({ success: true });
+            console.warn('[Whop/Webhook] Could not work out which account this event belongs to:', type);
+            await db.collection('whop_unresolved_events').add({
+                type, reason: 'no_owner_email', objectId: data.id || null, planId: data?.plan_id || data?.plan?.id || null,
+                receivedAt: new Date().toISOString(),
+            }).catch(() => {});
+            return res.json({ success: true, unresolved: true });
         }
 
-        const eventId = event.id || data.id || `${type}:${ownerEmail}:${data.created_at || Date.now()}`;
-        const dedupeRef = db.collection('whop_events').doc(String(eventId));
+        const eventId = event.id || req.headers['webhook-id'] || data.id || `${type}:${ownerEmail}:${data.created_at || Date.now()}`;
+        dedupeRef = db.collection('whop_events').doc(String(eventId));
         try {
             const dedupeSnap = await dedupeRef.get();
             if (dedupeSnap.exists) {
@@ -6384,7 +6496,7 @@ async function handleWhopWebhook(req, res) {
                 return res.json({ success: true, duplicate: true });
             }
             await dedupeRef.set({ type, ownerEmail, receivedAt: new Date().toISOString() });
-        } catch (e) { console.warn('[Whop/Webhook/Dedupe]', e.message); }
+        } catch (e) { console.warn('[Whop/Webhook/Dedupe]', e.message); dedupeRef = null; }
 
         if (metadata?.kind === 'enterprise_invoice') {
             await handleEnterpriseInvoiceEvent(db, type, data, metadata);
@@ -6394,12 +6506,15 @@ async function handleWhopWebhook(req, res) {
         // P0-5: if we cannot resolve a tier with certainty, ignore + alert.
         const tier = resolveWhopTier(data, metadata);
         if (!tier) {
-            console.error(`[Whop/Webhook] Could not resolve tier for event "${type}" for ${ownerEmail}. Check WHOP_PLAN_* env vars.`);
+            console.error(`[Whop/Webhook] Could not resolve tier for event "${type}" for ${ownerEmail}. Check the Whop plan IDs.`);
             await db.collection('whop_unresolved_events').add({
-                type, ownerEmail, planId: data?.plan_id || null, receivedAt: new Date().toISOString(),
+                type, ownerEmail, reason: 'unknown_plan', planId: data?.plan_id || data?.plan?.id || null, receivedAt: new Date().toISOString(),
             }).catch(() => {});
             return res.json({ success: true, unresolved: true });
         }
+
+        // Only membership IDs go in whopMembershipId (a payment event's own id is a payment id).
+        const membershipExtra = membershipId ? { whopMembershipId: membershipId } : {};
 
         if (type === 'membership.went_valid' || type === 'membership.activated' || type === 'payment.succeeded') {
             if (tier === 'enterprise') {
@@ -6408,7 +6523,6 @@ async function handleWhopWebhook(req, res) {
                 const seatCount  = parseInt(metadata.seat_count, 10)  || ENTERPRISE_PRICING.included.seats;
 
                 await db.collection('users').doc(ownerEmail).set({
-                    planUnlockedByPromo: false,
                     enterprise: {
                         monthlyCredits: creditPool,
                         maxAgents: agentCount,
@@ -6418,7 +6532,7 @@ async function handleWhopWebhook(req, res) {
                             calendly: true, push_alerts: true, email_agent: true, telegram_agent: true,
                         },
                         status: 'active',
-                        whopMembershipId: data.id || null,
+                        ...membershipExtra,
                         activatedAt: new Date().toISOString(),
                     },
                 }, { merge: true });
@@ -6427,22 +6541,24 @@ async function handleWhopWebhook(req, res) {
                     monthlyCredits: creditPool,
                     maxAgents: agentCount,
                     maxSeats: seatCount,
-                }, { whopMembershipId: data.id || null, allowOverage: true });
+                }, { ...membershipExtra, allowOverage: true });
 
                 console.log(`[Whop/Webhook] Enterprise activated for ${ownerEmail} — ${creditPool} credits, ${agentCount} agents, ${seatCount} seats/mo.`);
             } else {
-                await writeEntitlement(db, ownerEmail, tier, 'whop', null, { whopMembershipId: data.id || null, allowOverage: true });
+                await writeEntitlement(db, ownerEmail, tier, 'whop', null, { ...membershipExtra, allowOverage: true });
+                await db.collection('plan_checkouts').doc(ownerEmail).set(
+                    { status: 'completed', completedAt: new Date().toISOString() }, { merge: true }
+                ).catch(() => {});
                 console.log(`[Whop/Webhook] ${tier} activated for ${ownerEmail}.`);
             }
         } else if (type === 'membership.went_invalid' || type === 'membership.deactivated' || type === 'membership.cancelled') {
-            const periodEnd = data.current_period_end || data.expires_at || null;
-            const eventMembershipId = data.id || null;
+            const periodEnd = data.renewal_period_end || data.current_period_end || data.expires_at || null;
 
             // P0-5: only revoke if the event is about the CURRENT membership.
             const userSnap = await db.collection('users').doc(ownerEmail).get();
             const storedMembershipId = userSnap.exists ? userSnap.data()?.entitlement?.whopMembershipId : null;
-            if (storedMembershipId && eventMembershipId && storedMembershipId !== eventMembershipId) {
-                console.log(`[Whop/Webhook] Ignoring stale membership ${eventMembershipId} for ${ownerEmail} (current: ${storedMembershipId}).`);
+            if (storedMembershipId && membershipId && storedMembershipId !== membershipId) {
+                console.log(`[Whop/Webhook] Ignoring stale membership ${membershipId} for ${ownerEmail} (current: ${storedMembershipId}).`);
                 return res.json({ success: true, stale: true });
             }
 
@@ -6459,7 +6575,6 @@ async function handleWhopWebhook(req, res) {
                 console.log(`[Whop/Webhook] Cancellation scheduled for ${ownerEmail} at ${periodEnd}.`);
             } else {
                 await db.collection('users').doc(ownerEmail).set({
-                    planUnlockedByPromo: false,
                     enterprise: { status: 'cancelled', cancelledAt: new Date().toISOString() },
                 }, { merge: true });
                 await revokeEntitlement(db, ownerEmail, 'subscription_ended');
@@ -6472,6 +6587,8 @@ async function handleWhopWebhook(req, res) {
         return res.json({ success: true });
     } catch (err) {
         console.error('[Whop/Webhook]', err.message);
+        // Let Whop's retry through: forget the dedupe marker so the retry is processed.
+        if (dedupeRef) await dedupeRef.delete().catch(() => {});
         return res.status(500).json({ success: false, message: err.message });
     }
 }
@@ -10219,104 +10336,6 @@ async function handleROI(req, res) {
             assumptions: ROI_DEFAULTS,
         });
     } catch (err) {
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// PROMO CODES
-// ════════════════════════════════════════════════════════════════════════════
-async function handlePromoValidate(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { code, email } = req.body || {};
-    if (!code || !email)
-        return res.status(400).json({ success: false, message: 'Missing code or email.' });
-
-    // P1-25: require authentication and match the token email.
-    const auth = await requireAuth(req, res, { matches: [email], ownerOnly: true });
-    if (!auth) return;
-
-    if (await isRateLimitedDistributed(getDb(), `promo:${req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown'}`, 10, 60000)) {
-        return res.status(429).json({ success: false, message: 'Too many attempts. Please try again later.' });
-    }
-
-    const normalizedCode = String(code).trim().toUpperCase();
-    if (!normalizedCode)
-        return res.status(400).json({ success: false, message: 'Please enter a promo code.' });
-
-    try {
-        const db = getDb();
-        const promoRef = db.collection('promo_codes').doc(normalizedCode);
-
-        const result = await db.runTransaction(async (tx) => {
-            const snap = await tx.get(promoRef);
-            if (!snap.exists) {
-                return { success: false, message: 'Invalid or expired promo code.' };
-            }
-
-            const promo = snap.data();
-
-            if (promo.active === false) {
-                return { success: false, message: 'This promo code is no longer active.' };
-            }
-
-            if (promo.expiresAt && new Date(promo.expiresAt).getTime() < Date.now()) {
-                return { success: false, message: 'This promo code has expired.' };
-            }
-
-            if (!promo.planKey) {
-                return { success: false, message: 'This promo code is misconfigured. Please contact support.' };
-            }
-
-            const redeemedBy = Array.isArray(promo.redeemedBy) ? promo.redeemedBy : [];
-            const alreadyRedeemedByThisUser = redeemedBy.includes(email);
-
-            if (!alreadyRedeemedByThisUser) {
-                const maxRedemptions = typeof promo.maxRedemptions === 'number' ? promo.maxRedemptions : null;
-                const redeemedCount  = typeof promo.redeemedCount === 'number' ? promo.redeemedCount : redeemedBy.length;
-
-                if (maxRedemptions !== null && redeemedCount >= maxRedemptions) {
-                    return { success: false, message: 'This promo code has reached its redemption limit.' };
-                }
-
-                tx.set(promoRef, {
-                    redeemedCount: redeemedCount + 1,
-                    redeemedBy: [...redeemedBy, email],
-                    lastRedeemedAt: new Date().toISOString(),
-                }, { merge: true });
-            }
-
-            return { success: true, planKey: promo.planKey, promoLimits: promo.limits || null };
-        });
-
-        if (!result.success) {
-            const isGone = /expired|no longer active|reached its redemption limit/i.test(result.message || '');
-            return res.status(isGone ? 410 : 404).json(result);
-        }
-
-        if (!PLAN_LIMITS[result.planKey]) {
-            return res.status(400).json({ success: false, message: 'This promo code is misconfigured. Please contact support.' });
-        }
-
-        const entitlement = await writeEntitlement(
-            db, email, result.planKey, 'promo', result.promoLimits || null, { promoCode: normalizedCode }
-        );
-        const limits = resolvePlanLimits({ entitlement });
-
-        await db.collection('users').doc(email).set({ planUnlockedByPromo: true }, { merge: true });
-
-        return res.json({
-            success: true,
-            planKey: result.planKey,
-            limits: {
-                maxAgents: limits.maxAgents,
-                maxSeats: limits.maxSeats,
-                monthlyCredits: limits.monthlyCredits,
-            },
-            features: buildFeatureSnapshot(limits),
-        });
-    } catch (err) {
-        console.error('[Promo/Validate]', err.message);
         return res.status(500).json({ success: false, message: err.message });
     }
 }
