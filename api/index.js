@@ -306,6 +306,7 @@ const FEATURE_CATALOG = {
     telegramAgent:      { label: 'Telegram Channel',                        plans: ['teamplus', 'enterprise'] },
     slackAgent:         { label: 'Slack Channel',                           plans: ['teamplus', 'enterprise'] },
     zendeskAgent:       { label: 'Zendesk Channel (tickets, escalation, approvals)', plans: ['teamplus', 'enterprise'] },
+    metaAgent:          { label: 'Meta Channels (WhatsApp, Instagram & Messenger)', plans: ['teamplus', 'enterprise'] },
     firebaseDatabase:   { label: 'Firebase Live Database Source',           plans: ['teamplus', 'enterprise'] },
     supabaseDatabase:   { label: 'Supabase Live Database Source',           plans: ['teamplus', 'enterprise'] },
     canvaDesign:        { label: 'Canva Design Import',                     plans: ['teamplus', 'enterprise'] },
@@ -514,6 +515,10 @@ function sanitizeBotDataForPlan(botData, limits) {
         filtered = filtered.filter(c => c !== 'zendesk');
         stripped.push('zendeskAgent');
     }
+    if (!f.metaAgent && filtered.some(c => c === 'whatsapp' || c === 'instagram' || c === 'messenger')) {
+        filtered = filtered.filter(c => c !== 'whatsapp' && c !== 'instagram' && c !== 'messenger');
+        stripped.push('metaAgent');
+    }
     if (!filtered.length) filtered = ['widget'];
 
     botData.channels = filtered;
@@ -574,6 +579,33 @@ function resolvePlanLimits(userData) {
         features:       resolveFeatureAccess(tier, featureOverrides),
         entitlementSource: ent?.source || 'none',
         allowOverage:   !!ent?.allowOverage,
+    };
+}
+
+// A paid Team / Team+ subscription (billed through Whop) cannot be switched to another plan
+// until its current billing period is over. Returns the ISO date the lock lifts, or null.
+function getPlanChangeLockUntil(userData) {
+    const ent = userData?.entitlement;
+    if (!ent || ent.source !== 'whop') return null;
+    if (ent.tier !== 'team' && ent.tier !== 'teamplus') return null;
+    if (ent.status === 'revoked' || ent.status === 'cancelled') return null;
+    const end = ent.expiresAt || ent.periodEnd;
+    if (!end) return null;
+    const t = new Date(end).getTime();
+    return (!isNaN(t) && t > Date.now()) ? new Date(t).toISOString() : null;
+}
+
+function planLockedPayload(userData, requestedPlan) {
+    const until = getPlanChangeLockUntil(userData);
+    const tier = userData?.entitlement?.tier;
+    const dateLabel = until ? new Date(until).toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
+    return {
+        success: false,
+        planLocked: true,
+        lockedUntil: until,
+        currentPlan: tier || null,
+        requestedPlan: requestedPlan || null,
+        message: `Your ${PLAN_LIMITS[tier]?.label || 'current'} plan can be changed after ${dateLabel}, when your current billing period ends.`,
     };
 }
 
@@ -734,6 +766,8 @@ async function buildUsageSnapshot(db, requesterEmail) {
             label: limits.label,
             source: limits.entitlementSource,
             payAsYouGo: isPayg,
+            periodEnd: ctx.ownerProfile?.entitlement?.expiresAt || ctx.ownerProfile?.entitlement?.periodEnd || null,
+            changeLockedUntil: getPlanChangeLockUntil(ctx.ownerProfile),
         },
         billing,
         agents: {
@@ -3125,6 +3159,7 @@ export default async function handler(req, res) {
     if (path === '/api/design/import')             return handleDesignImport(req, res);
     if (path === '/api/company/check-username')           return handleCompanyCheckUsername(req, res);
     if (path === '/api/company/setup')                     return handleCompanySetup(req, res);
+    if (path === '/api/company/rename')                    return handleCompanyRename(req, res);
     if (path === '/api/company/join-code')                 return handleCompanyJoinCode(req, res);
     if (path === '/api/company/join-code/regenerate')      return handleCompanyJoinCodeRegenerate(req, res);
     if (path === '/api/company/capacity')                  return handleCompanyCapacity(req, res);
@@ -3357,6 +3392,7 @@ async function handleMetaOAuth(req, res) {
     const { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
     if (!(await requireOAuthStarter(req, res, email))) return;
+    if (await gateOAuthFeature(req, res, email, origin, 'metaAgent')) return;
 
     const appId = process.env.META_APP_ID;
     if (!appId) return res.status(500).send('Missing META_APP_ID env var.');
@@ -3664,6 +3700,12 @@ async function processMetaJob(job) {
     try {
         if (job.kind === 'media') {
             await sendMetaText(job.assetId, asset, job.senderId, META_MEDIA_REPLY);
+            return;
+        }
+
+        const ownerCtx = await resolveOwnerContext(db, asset.ownerEmail);
+        if (!resolvePlanLimits(ownerCtx.ownerProfile).features.metaAgent) {
+            console.warn('[Meta/Webhook] Plan does not include Meta channels:', asset.ownerEmail);
             return;
         }
 
@@ -5975,6 +6017,10 @@ async function handlePlanSelect(req, res) {
         const snap = await userRef.get();
         const data = snap.exists ? snap.data() : {};
 
+        if (getPlanChangeLockUntil(data) && planKey !== data.entitlement?.tier) {
+            return res.status(403).json(planLockedPayload(data, planKey));
+        }
+
         if (planKey === 'free') {
             if (data.entitlement?.tier === 'enterprise' && data.entitlement?.billingModel === 'payg') {
                 await chargeEnterprisePeriod(db, email, data, currentBillingPeriod(), { final: true })
@@ -6071,6 +6117,9 @@ async function handleEnterpriseStart(req, res) {
         const ent = snap.exists ? snap.data()?.entitlement : null;
         if (ent?.tier === 'enterprise' && ent?.billingModel === 'payg' && ent?.status === 'active') {
             return res.json({ success: true, alreadyActive: true });
+        }
+        if (getPlanChangeLockUntil(snap.exists ? snap.data() : {})) {
+            return res.status(403).json(planLockedPayload(snap.data(), 'enterprise'));
         }
 
         const appUrl = String(process.env.APP_URL || 'https://meboragents.com').replace(/\/$/, '');
@@ -6310,6 +6359,38 @@ function resolveWhopTier(data, metadata) {
     return null;
 }
 
+// When does the billing period that was just paid for end? Prefer what Whop sends; otherwise
+// work it out from the plan's billing cycle (monthly = +1 month, annual = +1 year).
+async function resolveWhopPeriodEnd(db, ownerEmail, tier, data, metadata) {
+    const candidates = [
+        data?.renewal_period_end, data?.current_period_end,
+        data?.membership?.renewal_period_end, data?.membership?.current_period_end,
+    ];
+    for (const c of candidates) {
+        const t = c ? new Date(c).getTime() : NaN;
+        if (!isNaN(t) && t > Date.now()) return new Date(t).toISOString();
+    }
+
+    let cycle = metadata?.billing_cycle === 'annual' ? 'annual' : (metadata?.billing_cycle === 'monthly' ? 'monthly' : null);
+    if (!cycle) {
+        const planIds = [data?.plan_id, data?.plan?.id, data?.membership?.plan_id, data?.membership?.plan?.id].filter(Boolean);
+        if (planIds.includes(whopPlanIdFor(tier, 'annual'))) cycle = 'annual';
+        else if (planIds.includes(whopPlanIdFor(tier, 'monthly'))) cycle = 'monthly';
+    }
+    if (!cycle) {
+        try {
+            const snap = await db.collection('plan_checkouts').doc(ownerEmail).get();
+            const c = snap.exists ? snap.data()?.billingCycle : null;
+            if (c === 'annual' || c === 'monthly') cycle = c;
+        } catch { /* fall through to monthly */ }
+    }
+
+    const end = new Date();
+    if (cycle === 'annual') end.setFullYear(end.getFullYear() + 1);
+    else end.setMonth(end.getMonth() + 1);
+    return end.toISOString();
+}
+
 function resolveWhopEmail(data, metadata) {
     const raw = metadata?.owner_email ||
                 metadata?.comex_email ||
@@ -6408,6 +6489,9 @@ async function handlePlanCheckout(req, res) {
         const ent = snap.exists ? snap.data()?.entitlement : null;
         if (ent?.tier === planKey && ent?.status === 'active' && ent?.source === 'whop') {
             return res.json({ success: true, alreadyActive: true });
+        }
+        if (getPlanChangeLockUntil(snap.exists ? snap.data() : {})) {
+            return res.status(403).json(planLockedPayload(snap.data(), planKey));
         }
 
         const appUrl = String(process.env.APP_URL || 'https://meboragents.com').replace(/\/$/, '');
@@ -6545,7 +6629,8 @@ async function handleWhopWebhook(req, res) {
 
                 console.log(`[Whop/Webhook] Enterprise activated for ${ownerEmail} — ${creditPool} credits, ${agentCount} agents, ${seatCount} seats/mo.`);
             } else {
-                await writeEntitlement(db, ownerEmail, tier, 'whop', null, { ...membershipExtra, allowOverage: true });
+                const periodEnd = await resolveWhopPeriodEnd(db, ownerEmail, tier, data, metadata);
+                await writeEntitlement(db, ownerEmail, tier, 'whop', null, { ...membershipExtra, allowOverage: true, periodEnd });
                 await db.collection('plan_checkouts').doc(ownerEmail).set(
                     { status: 'completed', completedAt: new Date().toISOString() }, { merge: true }
                 ).catch(() => {});
@@ -11634,6 +11719,118 @@ async function handleCompanySetup(req, res) {
         return res.json({ success: true, key });
     } catch (err) {
         console.error('[Company/Setup]', err.message);
+        return res.status(400).json({ success: false, message: err.message });
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// POST /api/company/rename  { ownerEmail, newUsername }
+// Moves the company to a new username: company + secret docs, the owner's profile and
+// every employee link (re-signed, because the signature binds the company key).
+// ════════════════════════════════════════════════════════════════════════════
+async function handleCompanyRename(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const { ownerEmail, newUsername } = req.body || {};
+    if (!ownerEmail || !newUsername)
+        return res.status(400).json({ success: false, message: 'Missing ownerEmail or newUsername.' });
+
+    const auth = await requireAuth(req, res, { matches: [ownerEmail], ownerOnly: true });
+    if (!auth) return;
+
+    const newKey = companyKeyFrom(newUsername);
+    if (!/^[a-z0-9_]{3,30}$/.test(newKey))
+        return res.status(400).json({ success: false, message: 'Username must be 3-30 letters, numbers, or underscores.' });
+    const displayUsername = '@' + String(newUsername).trim().replace(/^@/, '');
+
+    try {
+        const db = getDb();
+        const ownerRef = db.collection('users').doc(ownerEmail);
+        const ownerSnap = await ownerRef.get();
+        const owner = ownerSnap.exists ? ownerSnap.data() : {};
+        if (owner.accountType === 'employee')
+            return res.status(403).json({ success: false, message: 'Only the company owner can change the username.' });
+
+        const oldKey = owner.companyUsername;
+        if (!oldKey)
+            return res.status(400).json({ success: false, message: 'This account has no company username yet.' });
+
+        // The caller must really own the company they are renaming.
+        await requireCompanyOwner(db, oldKey, ownerEmail);
+
+        const oldCompanyRef = db.collection('companies').doc(oldKey);
+
+        // Same name, different capitalisation: only the display label changes.
+        if (newKey === oldKey) {
+            await oldCompanyRef.set({ displayUsername }, { merge: true });
+            return res.json({ success: true, key: oldKey, displayUsername });
+        }
+
+        const newCompanyRef = db.collection('companies').doc(newKey);
+        const oldSecretRef  = db.collection('company_secrets').doc(oldKey);
+        const newSecretRef  = db.collection('company_secrets').doc(newKey);
+
+        // 1) Create the new company + secret docs (fails if the name was just taken).
+        await db.runTransaction(async (tx) => {
+            const [newSnap, oldCompanySnap, oldSecretSnap] = await Promise.all([
+                tx.get(newCompanyRef), tx.get(oldCompanyRef), tx.get(oldSecretRef),
+            ]);
+            if (newSnap.exists) throw new Error('That username is already taken. Please pick another.');
+            tx.set(newCompanyRef, {
+                ...(oldCompanySnap.exists ? oldCompanySnap.data() : {}),
+                displayUsername,
+                previousUsername: oldKey,
+                renamedAt: new Date().toISOString(),
+            });
+            tx.set(newSecretRef, { ...(oldSecretSnap.exists ? oldSecretSnap.data() : { ownerEmail }) });
+        });
+
+        // 2) Point the owner and every employee at the new key.
+        const employeeSnap = await db.collection('users').where('employeeOf', '==', oldKey).get();
+        const moved = [];
+        try {
+            await ownerRef.set({ companyUsername: newKey }, { merge: true });
+            moved.push(ownerRef);
+
+            const docs = employeeSnap.docs;
+            for (let i = 0; i < docs.length; i += 400) {
+                const batch = db.batch();
+                docs.slice(i, i + 400).forEach(d => {
+                    const dd = d.data() || {};
+                    const upd = { employeeOf: newKey };
+                    // Re-stamp only links that were genuine before the rename.
+                    if (hasValidEmployeeLink(d.id, dd)) {
+                        try { upd.employeeLinkSig = signEmployeeLink(d.id, dd.employerOwnerEmail, newKey); } catch { /* no key configured */ }
+                    }
+                    batch.update(d.ref, upd);
+                });
+                await batch.commit();
+                docs.slice(i, i + 400).forEach(d => moved.push(d.ref));
+            }
+        } catch (err) {
+            // Roll back so nobody is left pointing at a half-moved company.
+            console.error('[Company/Rename] move failed, rolling back:', err.message);
+            try {
+                await ownerRef.set({ companyUsername: oldKey }, { merge: true });
+                for (const ref of moved) {
+                    if (ref.path === ownerRef.path) continue;
+                    const snap = await ref.get();
+                    const dd = snap.data() || {};
+                    const upd = { employeeOf: oldKey };
+                    try { upd.employeeLinkSig = signEmployeeLink(snap.id, dd.employerOwnerEmail, oldKey); } catch { /* no key configured */ }
+                    await ref.update(upd);
+                }
+                await Promise.all([newCompanyRef.delete(), newSecretRef.delete()]);
+            } catch (rbErr) { console.error('[Company/Rename] rollback failed:', rbErr.message); }
+            throw new Error('Could not change your username. Nothing was changed, please try again.');
+        }
+
+        // 3) Retire the old username.
+        await Promise.all([oldCompanyRef.delete().catch(() => {}), oldSecretRef.delete().catch(() => {})]);
+
+        return res.json({ success: true, key: newKey, displayUsername });
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ success: false, message: err.message });
+        console.error('[Company/Rename]', err.message);
         return res.status(400).json({ success: false, message: err.message });
     }
 }
