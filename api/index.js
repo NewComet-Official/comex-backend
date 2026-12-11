@@ -7172,29 +7172,31 @@ async function handleAccountDeleteCascade(req, res) {
                 await fetch(`https://api.whop.com/api/v1/memberships/${encodeURIComponent(membershipId)}/cancel`, {
                     method: 'POST',
                     headers: { 'Authorization': `Bearer ${whopApiKey}`, 'Content-Type': 'application/json' },
+                    signal: AbortSignal.timeout(5000),
                 }).catch(e => console.warn('[AccountDelete/WhopCancel]', e.message));
             }
         } catch (e) { console.warn('[AccountDelete/WhopCancel]', e.message); }
 
         const botsSnap = await db.collection('user_bots').where('owner', '==', email).get();
-        for (const d of botsSnap.docs) {
-            await wipeBotCompletely(db, d.id);
+        const botDocs = botsSnap.docs;
+        for (let i = 0; i < botDocs.length; i += 3) {
+            await Promise.all(botDocs.slice(i, i + 3).map(d => wipeBotCompletely(db, d.id)));
         }
 
-        await deleteQueryBatch(db, db.collection('appointments').where('owner', '==', email));
-        await deleteQueryBatch(db, db.collection('reports').where('owner', '==', email));
-        await deleteQueryBatch(db, db.collection('leads').where('owner', '==', email));
-        await deleteQueryBatch(db, db.collection('email_drafts').where('ownerEmail', '==', email));
-        await deleteQueryBatch(db, db.collection('email_queue').where('ownerEmail', '==', email));
-        await deleteQueryBatch(db, db.collection('telegram_sessions').where('ownerEmail', '==', email));
-
-        await deleteQueryBatch(db, db.collection('user_widgets').where('owner', '==', email));
-        await deleteQueryBatch(db, db.collection('human_requests').where('ownerEmail', '==', email));
-
-        // Inbox: tickets, team presence heartbeats and the auto-ticket rule
-        await deleteQueryBatch(db, db.collection('inbox_tickets').where('owner', '==', email));
-        await deleteQueryBatch(db, db.collection('human_presence').where('owner', '==', email));
-        await db.collection('inbox_settings').doc(String(email).replace(/[\/\s]/g, '_')).delete().catch(() => {});
+        // Independent collection sweeps run concurrently after agent data is wiped.
+        await Promise.all([
+            deleteQueryBatch(db, db.collection('appointments').where('owner', '==', email)),
+            deleteQueryBatch(db, db.collection('reports').where('owner', '==', email)),
+            deleteQueryBatch(db, db.collection('leads').where('owner', '==', email)),
+            deleteQueryBatch(db, db.collection('email_drafts').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('email_queue').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('telegram_sessions').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('user_widgets').where('owner', '==', email)),
+            deleteQueryBatch(db, db.collection('human_requests').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('inbox_tickets').where('owner', '==', email)),
+            deleteQueryBatch(db, db.collection('human_presence').where('owner', '==', email)),
+            db.collection('inbox_settings').doc(String(email).replace(/[\\/\\s]/g, '_')).delete().catch(() => {}),
+        ]);
 
         const userSnap = await db.collection('users').doc(email).get();
         const companyUsername = userSnap.data()?.companyUsername;
@@ -7205,13 +7207,15 @@ async function handleAccountDeleteCascade(req, res) {
         }
 
         await teardownZendeskAutomation(db, email).catch(() => {});
-        await deleteQueryBatch(db, db.collection('zendesk_drafts').where('ownerEmail', '==', email));
-        await deleteQueryBatch(db, db.collection('zendesk_tickets').where('ownerEmail', '==', email));
-        await deleteQueryBatch(db, db.collection('zendesk_events').where('ownerEmail', '==', email));
-        await teardownMetaAssets(db, email).catch(() => {});
-        await deleteQueryBatch(db, db.collection('meta_sessions').where('ownerEmail', '==', email));
-        await deleteQueryBatch(db, db.collection('meta_events').where('ownerEmail', '==', email));
-        await db.collection('user_secrets').doc(email).delete().catch(() => {});
+        await Promise.all([
+            deleteQueryBatch(db, db.collection('zendesk_drafts').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('zendesk_tickets').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('zendesk_events').where('ownerEmail', '==', email)),
+            teardownMetaAssets(db, email).catch(() => {}),
+            deleteQueryBatch(db, db.collection('meta_sessions').where('ownerEmail', '==', email)),
+            deleteQueryBatch(db, db.collection('meta_events').where('ownerEmail', '==', email)),
+            db.collection('user_secrets').doc(email).delete().catch(() => {}),
+        ]);
         await db.collection('users').doc(email).delete().catch(() => {});
 
         try {
