@@ -1,3 +1,101 @@
+
+User attachment
+Excellent! Your Vercel project already has the Slack OAuth environment variables configured. No need to recreate them.
+
+I can see:
+
+Variable
+
+Status
+
+SLACK_REDIRECT_URI
+
+Exists
+
+SLACK_CLIENT_SECRET
+
+Exists
+
+SLACK_CLIENT_ID
+
+Exists
+
+SLACK_SIGNING_SECRET
+
+Exists
+
+SLACK_BOT_TOKEN
+
+Exists
+
+So your existing Slack integration credentials are already present.
+
+Next step: Verify the redirect URI value
+Click the eye icon next to SLACK_REDIRECT_URI and check that it is:
+
+https://comex-backend.vercel.app/api/oauth/slack/callback
+Don't share the secret values here.
+
+Then we're ready for code
+We'll reuse your existing environment variables and callback path, and implement the OAuth popup flow on top of your current integration.
+
+Send me a confirmation that the redirect URI matches, and then we can move to updating your existing index.html and index.js.
+
+It matches. Send the updated codes as downloadable files
+I've updated your existing frontend and backend files to add the Slack OAuth popup connection flow, using your existing callback route and Vercel credentials.
+
+Download updated files
+Updated index.html
+
+Frontend — Slack connect popup and success/error handling
+
+Download index.html⁠
+
+Updated index.js
+
+Backend — OAuth callback and secure token exchange
+
+Download index.js⁠
+
+Both files in one ZIP
+
+Convenient bundle for deployment
+
+Download updated files ZIP⁠
+
+What's changed
+Connect Slack opens a popup.
+
+User authorizes the app on Slack.
+
+Backend exchanges the OAuth code for the Slack token.
+
+Token is encrypted and saved through your existing backend storage.
+
+Popup reports success or failure to your app.
+
+Connected workspace status refreshes automatically.
+
+Validation: Backend JavaScript syntax check passed. I haven't tested the live OAuth installation against your deployed Vercel project.
+
+Replace your existing files with these versions, deploy the backend and frontend, then test Connect Slack Workspace.
+
+
+index(1).html
+HTML
+
+index.js
+Code
+Send the index.js as a .txt
+Download the updated index.js as a .txt file⁠
+
+
+index.txt
+Document
+
+
+
+
 import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
@@ -4032,6 +4130,21 @@ async function runSlackScheduledJob(db) {
 // SLACK OAUTH (recommended path)
 // ════════════════════════════════════════════════════════════════════════════
 
+// Render a minimal same-origin completion page for OAuth popups. The app origin
+// comes from signed OAuth state and is checked by buildAppUrl/getAllowedOrigins.
+function slackOAuthPopupResult(req, origin, ok, message) {
+    const appUrl = buildAppUrl(req, origin);
+    let targetOrigin;
+    try { targetOrigin = new URL(appUrl).origin; }
+    catch { return res.status(400).send('Invalid application origin.'); }
+    const payload = JSON.stringify({ type: 'mebor-slack-oauth', success: !!ok, message: String(message || '').slice(0, 200) }).replace(/</g, '\\u003c');
+    const fallback = new URL(appUrl);
+    fallback.searchParams.set(ok ? 'slack_connected' : 'slack_error', ok ? '1' : String(message || 'oauth_failed').slice(0, 100));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Slack connection</title></head><body style="font:16px system-ui;padding:32px;text-align:center"><p>${ok ? 'Slack connected successfully.' : 'Slack connection failed.'}</p><p>You can close this window.</p><script>try{if(window.opener){window.opener.postMessage(${payload},${JSON.stringify(targetOrigin)});window.close();}else{location.replace(${JSON.stringify(fallback.toString())});}}catch(e){location.replace(${JSON.stringify(fallback.toString())});}</script></body></html>`);
+}
+
 // GET /api/oauth/slack?email=…&origin=…[&ticket=…]
 async function handleSlackOAuth(req, res) {
     const { email, origin } = req.query;
@@ -4075,16 +4188,7 @@ async function handleSlackOAuthCallback(req, res) {
     if (!parsed) return res.status(400).send('Invalid state parameter.');
     const { email, origin } = parsed;
 
-    const appUrl = buildAppUrl(req, origin);
-    const failRedirect = (msg) => {
-        try {
-            const url = new URL(appUrl);
-            url.searchParams.set('slack_error', msg);
-            return res.redirect(302, url.toString());
-        } catch {
-            return res.status(400).send(`Slack connection failed: ${msg}`);
-        }
-    };
+    const failRedirect = (msg) => slackOAuthPopupResult(req, origin, false, msg);
 
     if (error) return failRedirect(String(error).substring(0, 200));
     if (!code) return failRedirect('missing_code');
@@ -4154,13 +4258,7 @@ async function handleSlackOAuthCallback(req, res) {
             integrations: { slack: publicIntegrationFlag(true) },
         }, { merge: true });
 
-        try {
-            const url = new URL(appUrl);
-            url.searchParams.set('slack_connected', '1');
-            return res.redirect(302, url.toString());
-        } catch {
-            return res.status(200).send('Slack connected. You can close this tab.');
-        }
+        return slackOAuthPopupResult(req, origin, true, 'Slack connected successfully.');
     } catch (err) {
         console.error('[Slack/OAuth/Callback]', err.message);
         return failRedirect('server_error');
