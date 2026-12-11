@@ -6,6 +6,8 @@
 
     const scriptTag  = document.currentScript;
     const businessId = scriptTag?.getAttribute('data-business-id');
+    // Set by the dashboard's Test Agent page, so agents on any channel can be previewed.
+    const isPreview  = scriptTag?.getAttribute('data-preview') === 'true';
 
     if (!businessId) {
         console.error('Comex AI Widget Error: Missing data-business-id attribute.');
@@ -120,7 +122,7 @@
         if (r.ok) {
             const result = await r.json();
             if (result.success) {
-                if (result.agentBuildMode === 'email') {
+                if (result.agentBuildMode === 'email' && !isPreview) {
                     return;
                 }
                 config.name        = result.name        || config.name;
