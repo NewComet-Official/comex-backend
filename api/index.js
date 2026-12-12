@@ -4034,7 +4034,7 @@ async function runSlackScheduledJob(db) {
 
 // Render a minimal same-origin completion page for OAuth popups. The app origin
 // comes from signed OAuth state and is checked by buildAppUrl/getAllowedOrigins.
-function slackOAuthPopupResult(req, origin, ok, message) {
+function slackOAuthPopupResult(req, res, origin, ok, message) {
     const appUrl = buildAppUrl(req, origin);
     let targetOrigin;
     try { targetOrigin = new URL(appUrl).origin; }
@@ -4090,7 +4090,7 @@ async function handleSlackOAuthCallback(req, res) {
     if (!parsed) return res.status(400).send('Invalid state parameter.');
     const { email, origin } = parsed;
 
-    const failRedirect = (msg) => slackOAuthPopupResult(req, origin, false, msg);
+    const failRedirect = (msg) => slackOAuthPopupResult(req, res, origin, false, msg);
 
     if (error) return failRedirect(String(error).substring(0, 200));
     if (!code) return failRedirect('missing_code');
@@ -4160,7 +4160,7 @@ async function handleSlackOAuthCallback(req, res) {
             integrations: { slack: publicIntegrationFlag(true) },
         }, { merge: true });
 
-        return slackOAuthPopupResult(req, origin, true, 'Slack connected successfully.');
+        return slackOAuthPopupResult(req, res, origin, true, 'Slack connected successfully.');
     } catch (err) {
         console.error('[Slack/OAuth/Callback]', err.message);
         return failRedirect('server_error');
