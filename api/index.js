@@ -4032,6 +4032,39 @@ async function runSlackScheduledJob(db) {
 // SLACK OAUTH (recommended path)
 // ════════════════════════════════════════════════════════════════════════════
 
+// One Slack workspace can only be linked to one Mebor account. A stale claim (app uninstalled / token revoked,
+// or the same person under a different email casing) must not block a fresh connection, so each existing claim is
+// verified against Slack before it counts. Returns true only when another account holds a LIVE connection.
+async function slackWorkspaceTakenByOther(db, teamId, email) {
+    const me = String(email || '').toLowerCase();
+    const snap = await db.collection('user_secrets').where('integrations.slack.teamId', '==', teamId).limit(10).get();
+    for (const d of snap.docs) {
+        const sl = d.data()?.integrations?.slack;
+        if (!sl?.connected || d.id === email) continue;
+        const sameOwner = d.id.toLowerCase() === me;
+        let live = false;
+        if (!sameOwner) {
+            try {
+                const tok = sl.botTokenEnc ? decryptCredential(sl.botTokenEnc) : null;
+                if (tok) {
+                    const r = await fetch('https://slack.com/api/auth.test', { method: 'POST', headers: { Authorization: `Bearer ${tok}` } });
+                    const j = await r.json().catch(() => null);
+                    if (j === null) live = true;                       // Slack unreachable: stay conservative
+                    else live = !!(j.ok && (!j.team_id || j.team_id === teamId));
+                }
+            } catch (e) { live = true; console.warn('[Slack/StaleCheck]', d.id, e.message); }
+        }
+        if (live) return true;
+        // Stale or same-owner duplicate: release the old claim so the workspace can be re-linked.
+        try {
+            await d.ref.set({ integrations: { slack: null } }, { merge: true });
+            await db.collection('users').doc(d.id).set({ integrations: { slack: publicIntegrationFlag(false) } }, { merge: true });
+            console.log('[Slack/StaleCheck] released stale workspace claim', teamId, 'from', d.id);
+        } catch (e) { console.warn('[Slack/StaleRelease]', e.message); }
+    }
+    return false;
+}
+
 // Render a minimal same-origin completion page for OAuth popups. The app origin
 // comes from signed OAuth state and is checked by buildAppUrl/getAllowedOrigins.
 function slackOAuthPopupResult(req, res, origin, ok, message) {
@@ -4133,15 +4166,7 @@ async function handleSlackOAuthCallback(req, res) {
         const db = getDb();
 
         // One workspace can only be linked to one Mebor account.
-        const existing = await db.collection('user_secrets')
-            .where('integrations.slack.teamId', '==', teamId)
-            .limit(5)
-            .get();
-        let takenByOther = false;
-        existing.forEach(d => {
-            if (d.id !== email && d.data()?.integrations?.slack?.connected) takenByOther = true;
-        });
-        if (takenByOther) return failRedirect('workspace_already_connected');
+        if (await slackWorkspaceTakenByOther(db, teamId, email)) return failRedirect('workspace_already_connected');
 
         await setUserSecrets(db, email, {
             integrations: {
@@ -4207,10 +4232,7 @@ async function handleSlackConnectManual(req, res) {
         }
 
         // One workspace can only be linked to one Mebor account.
-        const existing = await db.collection('user_secrets').where('integrations.slack.teamId', '==', team).limit(5).get();
-        let takenByOther = false;
-        existing.forEach(d => { if (d.id !== ownerEmail && d.data()?.integrations?.slack?.connected) takenByOther = true; });
-        if (takenByOther)
+        if (await slackWorkspaceTakenByOther(db, team, ownerEmail))
             return res.status(409).json({ success: false, message: 'That Slack workspace is already connected to another Mebor account.' });
 
         await setUserSecrets(db, ownerEmail, {
