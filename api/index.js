@@ -8105,7 +8105,7 @@ async function fetchOneInbox(db, ownerEmail, config, startedAt) {
         tls: tlsOptions(),
         connectionTimeout: 5000,
         greetingTimeout:   5000,
-        socketTimeout:     8000,
+        socketTimeout:     20000,
     });
 
     let socketError = null;
@@ -8135,8 +8135,11 @@ async function fetchOneInbox(db, ownerEmail, config, startedAt) {
         const connectedAtMs = fullCfg.connectedAt ? new Date(fullCfg.connectedAt).getTime() : 0;
         const cutoffMs = connectedAtMs || (Date.now() - 24 * 60 * 60 * 1000);
 
-        const uids = await client.search({ seen: false }, { uid: true });
-        const batch = uids || [];
+        // Only unread mail since connect (IMAP SINCE is date-only), newest first,
+        // so an old unread backlog can't starve new messages.
+        const uids = await client.search({ seen: false, since: new Date(cutoffMs) }, { uid: true });
+        const batch = (uids || []).slice().reverse();
+        const mailboxKey = `${fullCfg.address.toLowerCase()}__${client.mailbox.uidValidity}`;
 
         for (const uid of batch) {
             if (Date.now() - startedAt > EMAIL_TICK_BUDGET_MS - 1500) break;
@@ -8145,7 +8148,7 @@ async function fetchOneInbox(db, ownerEmail, config, startedAt) {
             try {
                 const msg = await client.fetchOne(
                     uid,
-                    { envelope: true, source: true, internalDate: true },
+                    { envelope: true, source: { maxLength: 256 * 1024 }, internalDate: true },
                     { uid: true }
                 );
                 if (!msg) continue;
@@ -8155,8 +8158,7 @@ async function fetchOneInbox(db, ownerEmail, config, startedAt) {
 
                 const receivedMs = msg.internalDate ? new Date(msg.internalDate).getTime() : 0;
                 if (receivedMs && receivedMs < cutoffMs - 60_000) {
-                    try { await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true }); } catch {}
-                    continue;
+                    continue; // older than the connection: leave the user's mail untouched
                 }
 
                 const parsed = await parseEmailSource(msg.source, msg.envelope);
@@ -8165,7 +8167,7 @@ async function fetchOneInbox(db, ownerEmail, config, startedAt) {
                     continue;
                 }
 
-                const queueRef = db.collection('email_queue').doc(`${ownerEmail}__${uid}`);
+                const queueRef = db.collection('email_queue').doc(`${ownerEmail}__${mailboxKey}__${uid}`);
                 const claimed = await db.runTransaction(async (tx) => {
                     const existing = await tx.get(queueRef);
                     if (existing.exists) return false;
