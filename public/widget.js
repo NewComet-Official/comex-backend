@@ -46,19 +46,48 @@
     function writeChats(a) {
         try { localStorage.setItem(CHATS_KEY, JSON.stringify(a.slice(0, 30))); } catch (e) {}
     }
+    // AI-generated chat titles: asked once per conversation after the first bot reply; falls back to the first message.
+    const titleRequested = new Set();
+    function requestChatTitle(id, userText, botText) {
+        if (titleRequested.has(id)) return;
+        titleRequested.add(id);
+        fetch('https://comex-backend.vercel.app/api/chat/title', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ businessId, userMessage: String(userText || '').slice(0, 400), botReply: String(botText || '').slice(0, 400) })
+        }).then(r => r.json()).then(d => {
+            const t = d && typeof d.title === 'string' ? d.title.trim() : '';
+            if (!t) return;
+            const chats = readChats();
+            const c = chats.find(x => x.id === id);
+            if (!c) return;
+            c.title = t.slice(0, 60);
+            c.aiTitle = true;
+            writeChats(chats);
+            try { if (menuPanel && menuPanel.classList.contains('open')) renderMenu(); } catch (e) {}
+        }).catch(() => {});
+    }
     function persistPastChat() {
         if (!savePastChatsEnabled) return;
         const first = savedMessages.find(m => m.k === 'user');
         if (!first) return;
-        const chats = readChats().filter(c => c.id !== conversationId);
+        const all = readChats();
+        const prev = all.find(c => c.id === conversationId);
+        const chats = all.filter(c => c.id !== conversationId);
+        const keepAi = !!(prev && prev.aiTitle && prev.title);
         chats.unshift({
             id: conversationId,
-            title: String(first.text || 'Chat').slice(0, 40),
+            title: keepAi ? prev.title : String(first.text || 'Chat').slice(0, 40),
+            aiTitle: keepAi,
             updatedAt: Date.now(),
             messages: savedMessages.slice(-100),
             history: chatHistory.slice(-30),
         });
         writeChats(chats);
+        if (!keepAi) {
+            const firstBot = savedMessages.find(m => m.k === 'bot' && String(m.text || '').trim());
+            if (firstBot) requestChatTitle(conversationId, first.text, firstBot.text);
+        }
     }
     function saveSession() {
         try {
