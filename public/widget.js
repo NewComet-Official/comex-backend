@@ -968,18 +968,29 @@
     })();
 
     // ── Ultra-Clean Sanitized Markdown Message Parser ─────────────────────────
+    try { console.log('[MeborAgents] widget.js loaded: sources-circles v2'); } catch (e) {}
     // Splits a trailing "Sources:" block (bare URL list) off the reply so it can be shown as favicon circles.
     function splitSources(text) {
-        const src = String(text || '');
-        const m = src.match(/(?:^|\n)\s*\**Sources:?\**\s*\n((?:\s*(?:[-*•]\s*)?<?https?:\/\/\S+>?\s*(?:\n|$))+)\s*$/i);
-        if (!m) return { body: src, urls: [] };
-        const urls = [];
-        m[1].split('\n').forEach(l => {
-            const u = (l.match(/https?:\/\/[^\s<>]+/) || [])[0];
-            if (u && !urls.includes(u)) { let c = u.replace(/[.,;:!?]+$/, ''); while (c.endsWith(')') && (c.match(/\)/g) || []).length > (c.match(/\(/g) || []).length) c = c.slice(0, -1); urls.push(c); }
-        });
-        if (!urls.length) return { body: src, urls: [] };
-        return { body: src.slice(0, m.index).replace(/\s+$/, ''), urls: urls.slice(0, 8) };
+        const src = String(text || '').replace(/\r\n?/g, '\n');
+        const lines = src.split('\n');
+        // find the last "Sources" heading line whose remaining lines are only URLs / blanks
+        for (let i = lines.length - 1; i >= 0; i--) {
+            if (!/^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*(?:sources?|references?)\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i.test(lines[i])) continue;
+            const urls = [];
+            let ok = true;
+            for (let j = i + 1; j < lines.length; j++) {
+                const l = lines[j].trim();
+                if (!l) continue;
+                const raw = (l.match(/\]\((https?:\/\/\S+?)\)\s*$/) || [])[1] || (l.match(/https?:\/\/[^\s<>\]]+/) || [])[0];
+                if (!raw || !/^(?:[-*•]|\d+[.)])?\s*(?:\[[^\]]*\]\()?<?https?:\/\//.test(l)) { ok = false; break; }
+                let c = raw.replace(/[.,;:!?]+$/, '');
+                while (c.endsWith(')') && (c.match(/\)/g) || []).length > (c.match(/\(/g) || []).length) c = c.slice(0, -1);
+                if (!urls.includes(c)) urls.push(c);
+            }
+            if (ok && urls.length) return { body: lines.slice(0, i).join('\n').replace(/\s+$/, ''), urls: urls.slice(0, 8) };
+            return { body: src, urls: [] };
+        }
+        return { body: src, urls: [] };
     }
 
     function sourcesHtml(urls) {
