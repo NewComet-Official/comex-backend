@@ -328,6 +328,12 @@
         .cc-bubble p { margin: 0 0 6px; } .cc-bubble p:last-child { margin-bottom: 0; }
         .cc-bubble ul, .cc-bubble ol { margin: 4px 0 6px 18px; padding: 0; } .cc-bubble li { margin-bottom: 3px; }
         .cc-bubble a { color: inherit; text-decoration: underline; text-underline-offset: 2px; font-weight: 700; }
+        .cc-sources { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(128,128,128,0.22); }
+        .cc-src-label { font-size: 11px; font-weight: 600; opacity: .65; margin-right: 2px; }
+        .cc-bubble a.cc-src { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: #fff; border: 1px solid rgba(128,128,128,0.35); overflow: hidden; text-decoration: none; color: #334155; font-size: 12px; font-weight: 700; transition: transform .15s ease; }
+        .cc-bubble a.cc-src:hover { transform: translateY(-1px); }
+        .cc-bubble a.cc-src img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #fff; padding: 4px; box-sizing: border-box; border-radius: 50%; }
+        .cc-bubble a.cc-src .cc-src-fb { line-height: 1; }
         .cc-bubble code { background: rgba(15,23,42,.07); padding: 1px 6px; border-radius: 6px; font-size: .86em; }
 
         .cc-user { align-items: flex-end; }
@@ -962,7 +968,42 @@
     })();
 
     // ── Ultra-Clean Sanitized Markdown Message Parser ─────────────────────────
+    // Splits a trailing "Sources:" block (bare URL list) off the reply so it can be shown as favicon circles.
+    function splitSources(text) {
+        const src = String(text || '');
+        const m = src.match(/(?:^|\n)\s*\**Sources:?\**\s*\n((?:\s*(?:[-*•]\s*)?<?https?:\/\/\S+>?\s*(?:\n|$))+)\s*$/i);
+        if (!m) return { body: src, urls: [] };
+        const urls = [];
+        m[1].split('\n').forEach(l => {
+            const u = (l.match(/https?:\/\/[^\s<>]+/) || [])[0];
+            if (u && !urls.includes(u)) { let c = u.replace(/[.,;:!?]+$/, ''); while (c.endsWith(')') && (c.match(/\)/g) || []).length > (c.match(/\(/g) || []).length) c = c.slice(0, -1); urls.push(c); }
+        });
+        if (!urls.length) return { body: src, urls: [] };
+        return { body: src.slice(0, m.index).replace(/\s+$/, ''), urls: urls.slice(0, 8) };
+    }
+
+    function sourcesHtml(urls) {
+        if (!urls.length) return '';
+        const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        const chips = urls.map(u => {
+            let host = '';
+            try { host = new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
+            const letter = esc((host[0] || '?').toUpperCase());
+            const fav = 'https://www.google.com/s2/favicons?sz=64&domain=' + encodeURIComponent(host);
+            return `<a class="cc-src" href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="${esc(host)}" aria-label="${esc(host)}">` +
+                   `<span class="cc-src-fb">${letter}</span>` +
+                   `<img src="${fav}" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.previousSibling.style.display='none'" onerror="this.remove()">` +
+                   `</a>`;
+        }).join('');
+        return chips ? `<div class="cc-sources"><span class="cc-src-label">Sources</span>${chips}</div>` : '';
+    }
+
     function parseMarkdown(text) {
+        const _sp = splitSources(text);
+        return parseMarkdownBody(_sp.body) + sourcesHtml(_sp.urls);
+    }
+
+    function parseMarkdownBody(text) {
         let t = String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         t = t.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
              .replace(/(^|[^*])\*(?!\*)([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
