@@ -3085,6 +3085,7 @@ export default async function handler(req, res) {
     if (req.method === 'OPTIONS') return res.status(200).end();
 
     // ── Public routes (no auth) ──
+    if (path === '/api/chat/title')               return handleChatTitle(req, res);
     if (path === '/api/chat')                     return handleChat(req, res);
     if (path === '/api/widget/submit')            return handleWidgetSubmit(req, res);
     if (path === '/api/calendly/book')            return handleCalendlyPublicBook(req, res);
@@ -10249,6 +10250,58 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
     answer = finishSlots(answer);
     await logChat(db, businessId, convId, userMsg, answer, true, false, { source });
     return { answer, meta: { ...meta, _agent: routedAgent?.name || null } };
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// CHAT TITLE (short AI-generated title for the widget's "Past chats" list)
+// ════════════════════════════════════════════════════════════════════════════
+const TITLE_BUCKETS = new Map();
+function isTitleRateLimited(req) {
+    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    if (TITLE_BUCKETS.size > 5000) {
+        for (const [k, v] of TITLE_BUCKETS) if (now - v.start > 60000) TITLE_BUCKETS.delete(k);
+    }
+    const b = TITLE_BUCKETS.get(ip);
+    if (!b || now - b.start > 60000) { TITLE_BUCKETS.set(ip, { start: now, count: 1 }); return false; }
+    b.count++;
+    return b.count > 15;
+}
+
+async function handleChatTitle(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    if (isTitleRateLimited(req)) return res.status(429).json({ success: false, title: null });
+
+    const { businessId, userMessage, botReply } = req.body || {};
+    const u = String(userMessage || '').trim().slice(0, 400);
+    if (!businessId || !u) return res.status(400).json({ success: false, title: null });
+
+    try {
+        const db = getDb();
+        const botSnap = await db.collection('user_bots').doc(String(businessId)).get();
+        if (!botSnap.exists) return res.status(404).json({ success: false, title: null });
+
+        const modelKey = process.env.TITLE_MODEL_KEY || process.env.RAG_REWRITE_MODEL_KEY || process.env.FALLBACK_MODEL_KEY || 'gpt-4o-mini';
+        const msg = await callLLM({
+            modelKey,
+            messages: [
+                { role: 'system', content: 'You write very short titles for chat conversations. Reply with ONLY the title: 2 to 5 words, max 40 characters, in the same language as the user\'s message, Title Case for English, no quotes, no trailing punctuation, no emoji, no prefix like "Title:". Describe the topic, do not copy the greeting.' },
+                { role: 'user', content: `User message:\n${u}\n\nAssistant reply:\n${String(botReply || '').trim().slice(0, 400)}` },
+            ],
+            maxTokens: 24,
+            temperature: 0.3,
+        });
+        let title = String(msg?.content || '').split('\n')[0].trim()
+            .replace(/^title\s*:\s*/i, '')
+            .replace(/^["'“”‘’`*#\s]+|["'“”‘’`*\s.!?:;,]+$/g, '')
+            .replace(/\s+/g, ' ');
+        if (title.length > 48) title = title.slice(0, 48).replace(/\s+\S*$/, '').trim();
+        if (title.length < 2) return res.status(200).json({ success: true, title: null });
+        return res.status(200).json({ success: true, title });
+    } catch (e) {
+        console.warn('[ChatTitle]', e.message);
+        return res.status(200).json({ success: true, title: null });
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
