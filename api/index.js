@@ -10281,7 +10281,7 @@ async function handleChatTitle(req, res) {
         const botSnap = await db.collection('user_bots').doc(String(businessId)).get();
         if (!botSnap.exists) return res.status(404).json({ success: false, title: null });
 
-        const modelKey = process.env.TITLE_MODEL_KEY || process.env.RAG_REWRITE_MODEL_KEY || process.env.FALLBACK_MODEL_KEY || 'gpt-4o-mini';
+        const modelKey = process.env.TITLE_MODEL_KEY || 'mistral-nemo';
         const msg = await callLLM({
             modelKey,
             messages: [
