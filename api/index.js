@@ -5871,7 +5871,7 @@ Respond with ONLY a valid JSON object (no markdown fences, no commentary) matchi
 {
   "name": "Short descriptive widget name",
   "category": "snake_case_category_slug (e.g. appointment_form, appointment_booked, human_joined, tracker, lead_capture, feedback_survey, order_status, product_card, pricing_quote, newsletter_signup, or any fitting custom slug)",
-  "triggerKeywords": "comma-separated keywords or phrases that should trigger this widget in chat (e.g. book, schedule, appointment)",
+  "triggerKeywords": "one short sentence saying when the chat should show this widget (e.g. the visitor wants to book a visit)",
   "contextMessage": "Short conversational sentence shown right before the widget ONLY when user action is needed, e.g. 'Okay, fill out the following form to book your slot:' — or empty string '' if the widget is a self-contained display card",
   "config": {
     "mode": "custom",
@@ -9853,7 +9853,38 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
             } catch (e) { console.warn('[Chat/CalendlySlots]', e.message); }
         }
     }
-    const finishSlots = (text) => (slotCtx ? renderCalendlySlotLinks(text, slotCtx, source, useCalendarWidget) : text);
+    // The chat model chooses widgets itself: it ends its reply with [[widget:ID]], which is removed here.
+    // Only the web chat can draw widgets. Booked / human-joined cards are event driven, so they are not offered.
+    const widgetChoices = source !== 'web' || !AGENT_CAPABLE_MODELS.has(modelKey) ? [] : Object.entries(botSnap.data()?.uiWidgets || {})
+        .filter(([cat]) => !['appointment_booked', 'human_joined'].includes(cat) && (cat !== 'appointment_form' || bookingEnabled))
+        .flatMap(([category, list]) => (Array.isArray(list) ? list : []).map(d => ({ ...d, category })))
+        .filter(d => /^[\w-]+$/.test(d.id || ''));
+    // Data keys a card can display or pre-fill, read from its own config.
+    const widgetKeys = (d) => [...new Set([
+        ...(d.config?.fields || []).map(f => f?.key),
+        ...[...JSON.stringify(d.config || {}).matchAll(/\{\{(\w+)\}\}/g)].map(m => m[1]),
+        ...[...String(d.config?.html || '').matchAll(/<(?:input|select|textarea)\b[^>]*?\sname=["'](\w+)["']/gi)].map(m => m[1]),
+        ...(d.category === 'tracker' ? ['step'] : []),
+    ].filter(Boolean))].slice(0, 20);
+    const takeWidget = (text) => {
+        let chosen = null, ctx = {};
+        const clean = String(text || '').replace(/\[\[\s*widget\s*:\s*([\w-]+)\s*(\{[\s\S]*?\})?\s*\]\]/gi, (m, id, json) => {
+            const def = !chosen && widgetChoices.find(d => d.id === id);
+            if (def) {
+                chosen = def;
+                try {
+                    const data = JSON.parse(json || '{}');
+                    for (const k of widgetKeys(def)) {
+                        if (['string', 'number'].includes(typeof data[k])) ctx[k] = String(data[k]).slice(0, 200);
+                    }
+                } catch { /* bad JSON: show the card empty */ }
+            }
+            return '';
+        }).trim();
+        if (chosen && !meta.calendar) meta._widget = { category: chosen.category, id: chosen.id, ctx };
+        return clean || (chosen ? 'Here you go:' : '');
+    };
+    const finishSlots = (text) => takeWidget(slotCtx ? renderCalendlySlotLinks(text, slotCtx, source, useCalendarWidget) : text);
 
     const msgLower = userMsg.toLowerCase().trim();
 
@@ -10008,6 +10039,21 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
     // Strict grounding goes last so it outranks any persona / sub-agent text above it.
     sysPrompt += buildGroundingBlock(modelKey);
     if (files.length) sysPrompt += ATTACHMENT_PROMPT;
+    if (widgetChoices.length) {
+        const list = widgetChoices.map(d => JSON.stringify({
+            id: d.id,
+            name: String(d.name || '').slice(0, 80),
+            about: [d.config?.title, d.config?.subtitle].filter(Boolean).join(' - ').slice(0, 160),
+            showWhen: String(d.config?.triggerKeywords || '').slice(0, 300),
+            data: widgetKeys(d),
+        })).join('\n');
+        sysPrompt += `\n\n[CHAT WIDGETS]\nYou can display one of these interactive cards under your reply:\n${list}\n`
+            + 'Show one only when it clearly helps with what the visitor wants right now. Most replies need none. '
+            + '"showWhen" is the owner\'s guidance: judge by meaning, not exact words. '
+            + 'To show a card, write your normal short reply, then put [[widget:ID {"key":"value"}]] on the last line. '
+            + 'Fill the card\'s "data" keys only with facts from this conversation, the knowledge above or tool results. Leave out anything you do not know; never invent it. '
+            + 'For "step" use the 0-based position of the current stage. Do not repeat a card you already showed unless asked. Never mention this syntax.';
+    }
 
     const agentActionToolDefs = buildAgentActionToolDefs(agentActionsList);
     const _builtinDefs = buildBuiltinToolDefs(toolsConfig);
