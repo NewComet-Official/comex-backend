@@ -5850,6 +5850,23 @@ const WIDGET_BUILDER_MODELS = new Set([
 ]);
 const WIDGET_BUILDER_DEFAULT_MODEL = 'gemini-2.5-flash';
 
+// Reads a ```json settings block plus a ```html block (older all-in-one JSON replies still work).
+function parseWidgetReply(content) {
+    const raw = String(content || '').trim();
+    const htmlStart = raw.search(/```html/i);
+    const html = raw.match(/```html[^\n]*\n([\s\S]*)\n[ \t]*```/i)?.[1]
+        ?.split(/\n[ \t]*```[ \t]*(?:\n|$)/)[0].trim();
+    if (htmlStart !== -1 && !html) throw new Error('HTML block is cut off');
+    // Cut the HTML block out, wherever it is, so its CSS braces are not read as JSON.
+    const rest = htmlStart === -1 ? raw : raw.slice(0, htmlStart) + raw.slice(raw.indexOf(html, htmlStart) + html.length);
+    const json = rest.match(/```json\s*([\s\S]*?)```/i)?.[1] || rest;
+    const widget = JSON.parse(json.slice(json.indexOf('{'), json.lastIndexOf('}') + 1));
+    widget.config = widget.config || {};
+    if (html) widget.config.html = html;
+    if (!widget.config.html) throw new Error('No HTML in reply');
+    return widget;
+}
+
 async function handleWidgetGenerate(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
     const auth = await requireAuth(req, res);
@@ -5867,7 +5884,8 @@ async function handleWidgetGenerate(req, res) {
 
     const sys = `You are an expert UI/UX widget designer for MeborAgents Widget Studio (similar to Chatbase).
 The user will describe a chat widget they want their AI agent to display inside the chat window.
-Respond with ONLY a valid JSON object (no markdown fences, no commentary) matching this exact schema:
+Respond with exactly two fenced code blocks and no commentary.
+Block 1 is a \`\`\`json block with the widget settings, matching this schema (do NOT put any HTML in the JSON):
 {
   "name": "Short descriptive widget name",
   "category": "snake_case_category_slug (e.g. appointment_form, appointment_booked, human_joined, tracker, lead_capture, feedback_survey, order_status, product_card, pricing_quote, newsletter_signup, or any fitting custom slug)",
@@ -5886,12 +5904,12 @@ Respond with ONLY a valid JSON object (no markdown fences, no commentary) matchi
     "footer": "",
     "fields": [
       { "key": "field_key", "label": "Field Label", "type": "text|email|tel|date|time|number|select|textarea" }
-    ],
-    "html": "<div ...>...complete, modern, self-contained HTML+inline-CSS widget markup...</div>"
+    ]
   }
 }
+Block 2 is a \`\`\`html block with the complete, modern, self-contained HTML + CSS widget markup, written as normal HTML (no JSON escaping). Keep it compact.
 
-CRITICAL RULES FOR "config.html":
+CRITICAL RULES FOR THE HTML BLOCK:
 - Build a polished, modern, responsive card (max-width: 100%, clean rounded corners, subtle shadow, Plus Jakarta Sans / Inter font).
 - Every interactive input/select/textarea MUST have a clear \`name="field_key"\` attribute (e.g., \`name="name"\`, \`name="email"\`, \`name="date"\`, \`name="time"\`, \`name="rating"\`, \`name="note"\`) so the Widget Studio auto-sensor automatically binds it to the database!
 - If the widget has a submit button, wrap the inputs in a \`<form>\` or give the submit button \`type="submit"\` or \`data-cc-submit="true"\`. Do NOT use \`sendToChat()\` to dump raw form answers as a chat message — the platform automatically intercepts form submissions, saves all fields directly to Firestore, and shows a clean confirmation state!
@@ -5902,25 +5920,21 @@ CRITICAL RULES FOR "config.html":
         : `User request:\n${prompt}`;
 
     try {
-        const choice = await callLLM({
-            modelKey: builderModel,
-            messages: [
-                { role: 'system', content: sys },
-                { role: 'user', content: userPrompt },
-            ],
-            maxTokens: 4096,
-        });
-
-        let raw = String(choice?.content || '').trim();
-        raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-        const firstBrace = raw.indexOf('{');
-        const lastBrace = raw.lastIndexOf('}');
-        if (firstBrace !== -1 && lastBrace !== -1) {
-            raw = raw.slice(firstBrace, lastBrace + 1);
+        const messages = [
+            { role: 'system', content: sys },
+            { role: 'user', content: userPrompt },
+        ];
+        // Models sometimes break the format, so try once more before giving up.
+        for (let attempt = 1; ; attempt++) {
+            const choice = await callLLM({ modelKey: builderModel, messages, maxTokens: 6000 });
+            try {
+                const widget = parseWidgetReply(choice?.content);
+                return res.json({ success: true, widget, model: builderModel });
+            } catch (parseErr) {
+                console.warn('[WidgetGenerate] bad reply', builderModel, attempt, parseErr.message);
+                if (attempt >= 2) throw new Error('The model returned an incomplete widget. Try again or use a shorter request.');
+            }
         }
-
-        const parsed = JSON.parse(raw);
-        return res.json({ success: true, widget: parsed, model: builderModel });
     } catch (err) {
         console.error('[WidgetGenerate]', builderModel, err.message);
         return res.status(500).json({ success: false, message: 'AI Widget Builder could not generate the widget: ' + err.message });
