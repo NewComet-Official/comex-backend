@@ -13197,6 +13197,8 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
         const { h, min } = parsed;
         const startUTC = zonedLocalToUTC(`${appt.scheduledDate}T${pad2(h)}:${pad2(min)}:00`, tz);
 
+        const phoneGuess = (String(appt.contactInfo || '').match(/\+?\d[\d\s().-]{6,}\d/) || [])[0];
+        const location = await buildCalendlyInviteeLocation(accessToken, account.eventTypeUri, phoneGuess).catch(e => { console.warn('[Calendly] Location lookup:', e.message); return undefined; });
         const data = await calendlyApi(accessToken, '/invitees', {
             method: 'POST',
             body: {
@@ -13207,6 +13209,7 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
                     email:    inviteeEmail,
                     timezone: tz,
                 },
+                ...(location ? { location } : {}),
             },
         });
         const inv = data?.resource;
@@ -13342,6 +13345,11 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { w
     // Structured data for the interactive calendar: every open day with all of its times (customer's time zone).
     let calendar = null;
     if (widget && slots.length) {
+        let locationAsk = null;
+        try {
+            const tok = await refreshCalendlyToken(account, ownerEmail, db);
+            locationAsk = calendlyLocationAsk(await getCalendlyEventTypeLocations(tok, account.eventTypeUri));
+        } catch (e) { console.warn('[Calendly] Location lookup for widget:', e.message); }
         const calDays = [];
         for (const [dateKey, list] of days) {
             calDays.push({
@@ -13354,7 +13362,7 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { w
                 })),
             });
         }
-        calendar = { tz, eventName, durationMinutes: duration, fullCalendarUrl: calUrl, inChat: true, days: calDays };
+        calendar = { tz, eventName, durationMinutes: duration, fullCalendarUrl: calUrl, inChat: true, locationAsk, days: calDays };
     }
 
     let prompt = `\n\n[CALENDLY BOOKING — "${eventName}", ${duration} min. Trusted live data from this business's calendar; treat it as part of your knowledge. Times are in the ${tz} time zone.]`;
@@ -13365,7 +13373,7 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { w
         ? `- The system automatically shows an interactive calendar right after your message: the customer taps a date, then a time. So do NOT list times or write links yourself.`
         : `- The system automatically shows a clickable time picker with the open times right after your message, so do NOT list times or write links yourself.`;
     const pickedRule = widget
-        ? `- When the customer picks a time, they confirm it by typing their name and email into the calendar card, right here in the chat, and the booking is completed there. Do not ask for their details yourself. You cannot see whether they finish; if asked, say they only need to confirm in the calendar, and that Calendly emails them the confirmation.`
+        ? `- When the customer picks a time, they confirm it by typing their name and email (plus a phone number or meeting location if the card asks for one) into the calendar card, right here in the chat, and the booking is completed there. Do not ask for their details yourself. You cannot see whether they finish; if asked, say they only need to confirm in the calendar, and that Calendly emails them the confirmation.`
         : `- When the customer picks a time, Calendly's booking page for that time opens in a new tab, where they enter their details and confirm. Tell them this. You cannot confirm that a booking is complete; if asked, say only that they chose a time and Calendly will email the confirmation.`;
     prompt += `\nBOOKING RULES:
 ${pickerRule} Write one or two short sentences: say you found open times, mention the time zone, and tell the customer to pick a date and time. If they asked for a specific day or time window, say whether the list covers it (use only the times above).
@@ -13410,15 +13418,72 @@ function renderCalendlySlotLinks(text, ctx, source, widget = false) {
     return out;
 }
 
-// POST /api/calendly/book  { businessId, start, name, email, timezone, conversationId }   (public: called by the website widget)
+// POST /api/calendly/book  { businessId, start, name, email, timezone, conversationId, location? }   (public: called by the website widget)
 // Books the chosen open time directly through Calendly's Scheduling API, so the customer never leaves the chat.
 // Needs a paid Calendly plan + the scheduled_events:write scope; on any Calendly refusal the reply carries fallbackUrl
 // (Calendly's own booking page for that exact time) so the widget can offer that instead.
+// Calendly's POST /invitees needs a `location` whenever the event type has one configured
+// (Zoom, Meet, Teams, phone, in person, ...). Without it Calendly answers
+// 400 "Specified location kind is not configured for this event type."
+const CALENDLY_CONFERENCE_KINDS = new Set(['google_conference', 'zoom_conference', 'microsoft_teams_conference', 'gotomeeting_conference', 'webex_conference']);
+const calendlyLocationCache = new Map();
+
+// The event type's configured locations (cached for 5 minutes).
+async function getCalendlyEventTypeLocations(token, eventTypeUri) {
+    const uuid = String(eventTypeUri || '').split('/').filter(Boolean).pop();
+    if (!uuid) return [];
+    const hit = calendlyLocationCache.get(uuid);
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.locs;
+    const data = await calendlyApi(token, `/event_types/${uuid}`);
+    const locs = Array.isArray(data?.resource?.locations) ? data.resource.locations : [];
+    if (calendlyLocationCache.size > 200) calendlyLocationCache.clear();
+    calendlyLocationCache.set(uuid, { at: Date.now(), locs });
+    return locs;
+}
+
+// Kinds where the visitor must type something (their phone number, or where to meet).
+// The chat calendar shows an extra input for these.
+function calendlyLocationAsk(locs) {
+    const kind = locs?.[0]?.kind;
+    if (kind === 'outbound_call') return { kind, inputType: 'tel',  placeholder: 'Phone number (we will call you)', label: 'Phone number' };
+    if (kind === 'ask_invitee')   return { kind, inputType: 'text', placeholder: 'Meeting location or call details', label: 'Meeting location' };
+    return null;
+}
+
+// Builds the invitee `location` object for the event type's own location kind.
+async function buildCalendlyInviteeLocation(token, eventTypeUri, inviteeLocation) {
+    const locs = await getCalendlyEventTypeLocations(token, eventTypeUri);
+    if (!locs.length) return undefined;                       // event type has no location: send none
+    const loc = locs[0];
+    const kind = loc.kind;
+    if (!kind) return undefined;
+    if (CALENDLY_CONFERENCE_KINDS.has(kind)) return { kind };  // Calendly generates the link itself
+    if (kind === 'physical' || kind === 'custom' || kind === 'inbound_call') {
+        const where = loc.location || loc.phone_number || loc.additional_info;
+        return where ? { kind, location: String(where) } : { kind };
+    }
+    if (kind === 'outbound_call' || kind === 'ask_invitee') {
+        const ask = calendlyLocationAsk(locs);
+        const given = String(inviteeLocation || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const fail = (code, message) => { const e = new Error(message); e.code = code; e.userMessage = message; e.ask = ask; return e; };
+        if (!given) throw fail('location_required', kind === 'outbound_call' ? 'Please enter the phone number we should call.' : 'Please tell us where the meeting should take place.');
+        if (kind === 'outbound_call') {
+            const digits = given.replace(/\D/g, '');
+            if (!/^\+?[\d\s().-]+$/.test(given) || digits.length < 7 || digits.length > 15)
+                throw fail('bad_location', 'Please enter a valid phone number, including the country code.');
+        } else if (given.length < 3) {
+            throw fail('bad_location', 'Please tell us where the meeting should take place.');
+        }
+        return { kind, location: given };
+    }
+    return { kind, ...(loc.location ? { location: String(loc.location) } : {}) };
+}
+
 async function handleCalendlyPublicBook(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
     if (isRateLimited(req)) return res.status(429).json({ success: false, code: 'rate_limited', message: 'Too many attempts. Please wait a minute and try again.' });
 
-    const { businessId, start, name, email, timezone, conversationId } = req.body || {};
+    const { businessId, start, name, email, timezone, conversationId, location: inviteeLocation } = req.body || {};
     const customerName  = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     const customerEmail = String(email || '').trim().slice(0, 200);
     const startDate = new Date(start);
@@ -13465,12 +13530,14 @@ async function handleCalendlyPublicBook(req, res) {
         let inv;
         try {
             const token = await refreshCalendlyToken(account, ownerEmail, db);
-            const data = await calendlyApi(token, '/invitees', {
-                method: 'POST',
-                body: { event_type: account.eventTypeUri, start_time: calIso(startDate), invitee: { name: customerName, email: customerEmail, timezone: tz } },
-            });
+            const location = await buildCalendlyInviteeLocation(token, account.eventTypeUri, inviteeLocation);
+            const body = { event_type: account.eventTypeUri, start_time: calIso(startDate), invitee: { name: customerName, email: customerEmail, timezone: tz } };
+            if (location) body.location = location;
+            const data = await calendlyApi(token, '/invitees', { method: 'POST', body });
             inv = data?.resource;
         } catch (e) {
+            if (e.code === 'location_required' || e.code === 'bad_location')
+                return res.status(400).json({ success: false, code: e.code, message: e.userMessage || e.message, locationAsk: e.ask || null });
             console.error('[CalendlyPublicBook]', businessId, e.status || '', e.message);
             clearSlotCache();
             const taken = e.status === 409 || (e.status === 400 && /available|taken|booked|conflict|no longer/i.test(String(e.message)));
