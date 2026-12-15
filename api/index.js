@@ -7533,11 +7533,14 @@ function escapeHtmlForEmail(str) {
         .replace(/>/g, '&gt;');
 }
 
+// Shared design tokens — keep in sync with .email-preview-* CSS in index.html
+const EMAIL_FONT_STACK = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+
 function markdownToEmailHtml(raw) {
     let text = escapeHtmlForEmail(raw || '').trim();
-    if (!text) return '<p style="margin:0 0 10px 0;">(empty)</p>';
+    if (!text) return `<p style="margin:0 0 10px 0;">(empty)</p>`;
 
-    text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    text = text.replace(/\*\*(.+?)\*\*/g, '<strong style="color:#1e293b; font-weight:700;">$1</strong>');
     text = text.replace(/(^|[^*])\*(?!\*)([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
     text = text.replace(/`([^`]+)`/g, '<code style="background:#f1f5f9;padding:1px 5px;border-radius:4px;">$1</code>');
 
@@ -7549,8 +7552,8 @@ function markdownToEmailHtml(raw) {
     const flushList = () => {
         if (!listBuffer.length) return;
         const tag = listType === 'ol' ? 'ol' : 'ul';
-        html += `<${tag} style="margin:0 0 12px 20px; padding:0;">` +
-            listBuffer.map(li => `<li style="margin-bottom:5px;">${li}</li>`).join('') +
+        html += `<${tag} style="margin:6px 0 10px 20px; padding:0;">` +
+            listBuffer.map(li => `<li style="margin:0 0 4px 0; padding:0;">${li}</li>`).join('') +
             `</${tag}>`;
         listBuffer = [];
         listType = null;
@@ -7573,28 +7576,56 @@ function markdownToEmailHtml(raw) {
             flushList();
         } else {
             flushList();
-            html += `<p style="margin:0 0 12px 0;">${trimmed}</p>`;
+            html += `<p style="margin:0 0 10px 0;">${trimmed}</p>`;
         }
     });
     flushList();
-    return html || `<p style="margin:0 0 12px 0;">${text}</p>`;
+    return html || `<p style="margin:0 0 10px 0;">${text}</p>`;
 }
 
+// Email clients strip inline SVG, so the badge uses a text glyph (same one the dashboard preview uses).
 function buildAiEmailBadgeHtml() {
-    return `<div style="display:inline-block; padding:6px 14px; border-radius:100px; background:#EAF8F0; color:#16A34A; font-size:12px; font-weight:800; font-family:'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; letter-spacing:0.01em; margin-top:16px;">&#10022;&nbsp; Auto-replied with AI</div>`;
+    return `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>` +
+        `<td style="background:#EAF8F0; border-radius:100px; padding:6px 14px; font-family:${EMAIL_FONT_STACK}; font-size:12px; font-weight:800; line-height:1.4; color:#16A34A; white-space:nowrap;">` +
+        `<span style="color:#C026D3;">&#10022;</span>&nbsp; Auto-replied with AI</td></tr></table>`;
 }
 
-function buildEmailHtmlBody(replyText, botName) {
-    const safeName = (botName || 'Support Bot').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function formatEmailTimeLabel(date = new Date()) {
+    try {
+        return date.toLocaleTimeString('en-US', {
+            hour: '2-digit',
+            minute: '2-digit',
+            timeZone: process.env.EMAIL_DISPLAY_TIMEZONE || 'Asia/Kolkata',
+        });
+    } catch {
+        return '';
+    }
+}
+
+// Table-based layout: Gmail/Outlook/Apple Mail ignore or strip flexbox, which broke the avatar + name row.
+function buildEmailHtmlBody(replyText, botName, subject) {
+    const safeName = escapeHtmlForEmail(botName || 'Support Bot');
     const initial = safeName.trim().charAt(0).toUpperCase() || 'A';
-    return `<div style="font-family:'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size:14px; line-height:1.65; color:#334155; max-width:600px; background:#ffffff; border:1px solid #e2e8f0; border-radius:18px; padding:20px 22px; box-shadow:0 10px 28px -8px rgba(15,23,42,0.08); box-sizing:border-box;">
-        <div style="display:flex; align-items:center; gap:12px; margin-bottom:14px;">
-            <div style="width:38px;height:38px;border-radius:50%;background:#e2e8f0;color:#475569;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;font-family:'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">${initial}</div>
-            <div style="font-weight:800;color:#0f172a;font-size:15px;">${safeName}</div>
-        </div>
-        ${markdownToEmailHtml(replyText)}
-        ${buildAiEmailBadgeHtml()}
-    </div>`;
+    const cleanSubject = String(subject || '').replace(/^\s*(re:\s*)+/i, '').trim();
+    const safeSubject = escapeHtmlForEmail(cleanSubject || '(no subject)');
+    const time = escapeHtmlForEmail(formatEmailTimeLabel());
+
+    return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:600px; border-collapse:separate;">
+<tr><td style="background:#ffffff; border:1px solid #e2e8f0; border-radius:18px; padding:20px 22px; font-family:${EMAIL_FONT_STACK}; font-size:14px; line-height:1.65; color:#475569;">
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin-bottom:14px;"><tr>
+        <td width="38" valign="middle" style="width:38px;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+                <td width="38" height="38" align="center" valign="middle" style="width:38px; height:38px; border-radius:50%; background:#e2e8f0; color:#475569; font-family:${EMAIL_FONT_STACK}; font-weight:700; font-size:15px; line-height:38px; text-align:center;">${initial}</td>
+            </tr></table>
+        </td>
+        <td valign="middle" style="padding-left:12px; font-family:${EMAIL_FONT_STACK}; font-weight:800; color:#0f172a; font-size:15px; line-height:1.3;">${safeName}</td>
+        <td valign="middle" align="right" style="font-family:${EMAIL_FONT_STACK}; font-size:12.5px; color:#64748b; white-space:nowrap;">${time}</td>
+    </tr></table>
+    <div style="font-family:${EMAIL_FONT_STACK}; font-weight:800; color:#0f172a; font-size:16px; line-height:1.4; margin:0 0 12px 0;">${safeSubject}</div>
+    <div style="font-family:${EMAIL_FONT_STACK}; font-size:14px; line-height:1.65; color:#475569; margin:0 0 16px 0;">${markdownToEmailHtml(replyText)}</div>
+    ${buildAiEmailBadgeHtml()}
+</td></tr>
+</table>`;
 }
 
 async function sendEmailViaSMTP(emailCfg, password, { to, subject, text, html, botName }) {
@@ -7613,7 +7644,7 @@ async function sendEmailViaSMTP(emailCfg, password, { to, subject, text, html, b
         to,
         subject,
         text,
-        html: html || buildEmailHtmlBody(text, botName),
+        html: html || buildEmailHtmlBody(text, botName, subject),
     });
 }
 
