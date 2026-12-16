@@ -528,10 +528,62 @@ function sanitizeBotDataForPlan(botData, limits) {
 }
 
 const CREDIT_COSTS = {
-    message:       1,
-    routing:       1,
-    toolFollowUp:  1,
+    message:       1,   // legacy flat rate; replies now use creditsForReply()
+    routing:       1,   // sub-agent routing classifier call
+    toolFollowUp:  1,   // legacy flat rate; tool rounds now use modelCreditRate() + toolCreditExtra()
 };
+
+// ── Credit pricing ──────────────────────────────────────────────────────────────
+// Credits charged per AI reply, by model. 1 credit = one reply from a lightweight model.
+// KEEP IN SYNC with window.CREDIT_COSTS in index.html (that copy only drives the UI).
+const MODEL_CREDIT_RATES = {
+    // Lite (1): small / fast / free-upstream models
+    'llama-3.2-1b-instruct': 1, 'llama-3.1-8b-instruct': 1, 'gemma-3-4b': 1, 'gemma-3-12b': 1, 'gemma-3-27b': 1,
+    'deepseek-v4-flash-0423': 1, 'deepseek-v4-flash-0731': 1, 'gpt-4o-mini': 1, 'gpt-oss-20b': 1,
+    'mistral-nemo': 1, 'mistral-small-3': 1, 'mistral-small-3.2-24b': 1, 'mistral-small-3.1-24b': 1, 'microsoft-phi-4': 1,
+    'gemma-4-26b-a4b': 1, 'gemma-4-31b': 1, 'qwen-3.8-27b': 1,
+    // Standard (2)
+    'gemini-2.5-flash': 2, 'llama-3.3-70b-instruct': 2, 'mistral-small-4': 2, 'mistral-saba': 2,
+    'nvidia-llama-3.1-nemotron-70b': 2, 'nvidia-mistral-nemo-12b': 2,
+    // Advanced (3)
+    'llama-4-maverick': 3, 'gpt-oss-120b': 3, 'gpt-6-luna': 3, 'muse-ember': 3,
+    // Heavy (4-5)
+    'claude-haiku-5.5': 4, 'nvidia-nemotron-4-340b': 4, 'gpt-6-luna-pro': 5,
+};
+const CREDIT_CHANNEL_SURCHARGE = { email: 1, slack: 1, zendesk: 1 };   // long drafted replies
+const CREDIT_FILE_EXTRA = 1;                                           // per attachment read, max 3 per message
+const CREDIT_TOOL_EXTRA = { web_search: 1, read_page: 1 };             // on top of the model rate for that step
+
+function modelCreditRate(modelKey) {
+    const r = MODEL_CREDIT_RATES[modelKey];
+    return Number.isFinite(r) ? r : 1;
+}
+function creditsForReply({ modelKey, source = 'web', fileCount = 0 } = {}) {
+    const files = Math.min(Math.max(parseInt(fileCount, 10) || 0, 0), 3);
+    return modelCreditRate(modelKey) + (CREDIT_CHANNEL_SURCHARGE[source] || 0) + files * CREDIT_FILE_EXTRA;
+}
+function toolCreditExtra(toolName) {
+    return CREDIT_TOOL_EXTRA[toolName] || 0;
+}
+
+// Per-agent counters shown on the dashboard cards: creditsUsed (all-time),
+// creditsUsedMonth + creditsMonth ('YYYY-MM') on user_bots/{businessId}.
+async function recordAgentCredits(db, businessId, amount) {
+    if (!businessId || !(amount > 0)) return;
+    const ref = db.collection('user_bots').doc(String(businessId));
+    const period = currentBillingPeriod();
+    await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return;                       // never resurrect a deleted agent
+        const d = snap.data() || {};
+        const monthBase = d.creditsMonth === period ? toPositiveInt(d.creditsUsedMonth, 0) : 0;
+        tx.set(ref, {
+            creditsUsed:      toPositiveInt(d.creditsUsed, 0) + amount,
+            creditsUsedMonth: monthBase + amount,
+            creditsMonth:     period,
+        }, { merge: true });
+    });
+}
 
 const CREDIT_TOKENS_PER_UNIT = 2000;
 function creditsForMessage(messages, outputText) {
@@ -651,7 +703,7 @@ async function consumeCredits(db, ownerEmail, amount, opts = {}) {
     const ref = db.collection('users').doc(ownerEmail);
 
     try {
-        return await db.runTransaction(async (tx) => {
+        const result = await db.runTransaction(async (tx) => {
             const snap = await tx.get(ref);
             const data = snap.exists ? snap.data() : {};
             const limits = resolvePlanLimits(data);
@@ -685,6 +737,10 @@ async function consumeCredits(db, ownerEmail, amount, opts = {}) {
                 overage: newUsed > limits.monthlyCredits,
             };
         });
+        if (result?.allowed && opts.businessId) {
+            recordAgentCredits(db, opts.businessId, amount).catch(e => console.warn('[Credits/Agent]', e.message));
+        }
+        return result;
     } catch (err) {
         console.error('[Credits/Consume]', ownerEmail, err.message);
         if (opts.force) return { allowed: true, error: err.message };
@@ -692,8 +748,8 @@ async function consumeCredits(db, ownerEmail, amount, opts = {}) {
     }
 }
 
-function addCreditUsage(db, ownerEmail, amount) {
-    return consumeCredits(db, ownerEmail, amount, { force: true }).catch(() => null);
+function addCreditUsage(db, ownerEmail, amount, businessId) {
+    return consumeCredits(db, ownerEmail, amount, { force: true, businessId }).catch(() => null);
 }
 
 async function writeEntitlement(db, email, tier, source, limitsOverride, extra = {}) {
@@ -3050,6 +3106,7 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
         }
 
         messages.push({ role: 'assistant', content: choice.content || null, tool_calls: calls });
+        let toolExtraCredits = 0;
         for (const tc of calls) {
             const name = tc.function?.name;
             let args = {};
@@ -3059,6 +3116,7 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
             }
             const result = await executeAnyTool(name, args, ctx);
             used.push(name);
+            if (result?.success !== false) toolExtraCredits += toolCreditExtra(name);
             if (Array.isArray(result?._sources)) sources.push(...result._sources);
             const { _sources, ...forModel } = result || {};
             messages.push({
@@ -3066,7 +3124,7 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
                 content: JSON.stringify(forModel).substring(0, 8000),
             });
         }
-        await addCreditUsage(ctx.db, ctx.ownerEmail, CREDIT_COSTS.toolFollowUp);
+        await addCreditUsage(ctx.db, ctx.ownerEmail, modelCreditRate(modelKey) + toolExtraCredits, ctx.businessId);
         if (typeof onStatus === 'function') {
             try { onStatus({ tool: null, caption: 'Putting your answer together…' }); } catch { /* ignore */ }
         }
@@ -8277,9 +8335,21 @@ async function runEmailReplyJob(db, startedAt) {
     const skipped = [];
 
     for (const [ownerEmail, group] of Object.entries(byOwner)) {
-        const credit = await consumeCredits(db, ownerEmail, CREDIT_COSTS.message * group.length);
+        const itemCosts = await Promise.all(group.map(async (it) => {
+            let mk = DEFAULT_MODEL_KEY;
+            try {
+                const bs = await db.collection('user_bots').doc(it.businessId).get();
+                const k = bs.exists ? bs.data()?.modelKey : null;
+                if (MODEL_REGISTRY[k]) mk = k;
+            } catch { /* fall back to the default model's rate */ }
+            return creditsForReply({ modelKey: mk, source: 'email' });
+        }));
+        const credit = await consumeCredits(db, ownerEmail, itemCosts.reduce((a, b) => a + b, 0));
         if (credit.allowed) {
-            group.forEach(it => approvedIds.add(it.id));
+            group.forEach((it, i) => {
+                approvedIds.add(it.id);
+                recordAgentCredits(db, it.businessId, itemCosts[i]).catch(e => console.warn('[Credits/Agent]', e.message));
+            });
         } else {
             for (const it of group) {
                 skipped.push(it.id);
@@ -9827,8 +9897,8 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
         }
     }
 
-    const creditCost = CREDIT_COSTS.message;
-    const creditState = await consumeCredits(db, ownerEmail, creditCost);
+    const creditCost = creditsForReply({ modelKey, source, fileCount: files.length });
+    const creditState = await consumeCredits(db, ownerEmail, creditCost, { businessId });
     if (!creditState.allowed) {
         const reply = creditState.reason === 'exhausted'
             ? "I'm offline for the moment — this assistant has reached its monthly message limit. Please reach out to the business directly and they'll get back to you."
@@ -9857,6 +9927,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
         remaining: creditState.remaining,
         percentUsed: creditState.percentUsed,
         warning: creditState.warning,
+        charged: creditCost,
     };
     meta._credits = creditMeta;
 
@@ -10075,7 +10146,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
     let routedAgent = null;
     if (subAgents.length) {
         routedAgent = await routeToSubAgent(modelKey, userMsg, subAgents);
-        await addCreditUsage(db, ownerEmail, CREDIT_COSTS.routing);
+        await addCreditUsage(db, ownerEmail, CREDIT_COSTS.routing, businessId);
         if (routedAgent) {
             sysPrompt += `\n\n[ACTIVE SPECIALIZED AGENT: ${routedAgent.name}]\nYou are now acting as this specialized agent. Follow its instructions closely while still respecting the behavior settings above.\n${routedAgent.systemPrompt}`;
         }
@@ -10303,7 +10374,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
                     toolChoice: 'none',
                     temperature: LLM_CHAT_TEMPERATURE,
                 });
-                await addCreditUsage(db, ownerEmail, CREDIT_COSTS.toolFollowUp);
+                await addCreditUsage(db, ownerEmail, modelCreditRate(modelKey), businessId);
                 if (followUpChoice?.content) followUpChoice.content = stripThinkingTags(followUpChoice.content);
             } catch (err) {
                 console.error('[AgentActions/FollowUp]', err.message);
@@ -10441,7 +10512,7 @@ async function handleChat(req, res) {
                 return res.status(403).json({ success: false, message: 'That model requires a paid plan.' });
             }
 
-            const credit = await consumeCredits(db, botDoc.owner, CREDIT_COSTS.message);
+            const credit = await consumeCredits(db, botDoc.owner, creditsForReply({ modelKey: metaModelKey }), { businessId });
             if (!credit.allowed) {
                 return res.json({ success: false, message: 'Monthly credits exhausted.', answer: 'Monthly credits exhausted.' });
             }
