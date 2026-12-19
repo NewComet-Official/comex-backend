@@ -1,10 +1,7 @@
 import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
-import { OAuth2Client } from 'google-auth-library';
-import { Resend } from 'resend';
-import { ImapFlow } from 'imapflow';
-import nodemailer from 'nodemailer';
+// resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
 // Vercel Function configuration. Hobby plan clamps to 10s; Pro allows up to 60s.
 export const config = {
@@ -3038,7 +3035,7 @@ async function toolSendEmail(ctx, { to, subject, body }) {
 
     const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     try {
-        await getResend().emails.send({
+        await (await getResend()).emails.send({
             from: process.env.RESEND_FROM_EMAIL || 'Mebor AI <noreply@meboragents.com>',
             to: recipient,
             subject: `[${ctx.botName}] ${String(subject || 'Message').substring(0, 120)}`,
@@ -6024,6 +6021,7 @@ async function handleModels(req, res) {
         provider: 'openrouter',
         premium:  isPremiumModel(key),
     }));
+    res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=600, stale-while-revalidate=86400');
     return res.json({ success: true, models });
 }
 
@@ -7547,6 +7545,7 @@ function tlsOptions() {
 }
 
 async function testImapLogin({ host, port, useSSL, address, password }) {
+    const { ImapFlow } = await import('imapflow');
     const client = new ImapFlow({
         host,
         port: Number(port),
@@ -7566,6 +7565,7 @@ async function testImapLogin({ host, port, useSSL, address, password }) {
 }
 
 async function testSmtpLogin({ host, port, useSSL, address, password }) {
+    const nodemailer = (await import('nodemailer')).default;
     const transporter = nodemailer.createTransport({
         host,
         port: Number(port),
@@ -7687,6 +7687,7 @@ function buildEmailHtmlBody(replyText, botName, subject) {
 }
 
 async function sendEmailViaSMTP(emailCfg, password, { to, subject, text, html, botName }) {
+    const nodemailer = (await import('nodemailer')).default;
     const transporter = nodemailer.createTransport({
         host: emailCfg.smtpHost,
         port: emailCfg.smtpPort,
@@ -8200,6 +8201,7 @@ async function fetchOneInbox(db, ownerEmail, config, startedAt) {
     if (!fullCfg?.passwordEnc) return { skipped: 'no-credentials' };
     const password = decryptCredential(fullCfg.passwordEnc);
 
+    const { ImapFlow } = await import('imapflow');
     const client = new ImapFlow({
         host: fullCfg.imapHost,
         port: fullCfg.imapPort,
@@ -12907,14 +12909,15 @@ async function handleAccountChangeEmail(req, res) {
 // ════════════════════════════════════════════════════════════════════════════
 const PASSWORD_RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 
-function getResend() {
+async function getResend() {
     if (!process.env.RESEND_API_KEY) throw new Error('Missing RESEND_API_KEY env var.');
+    const { Resend } = await import('resend');
     return new Resend(process.env.RESEND_API_KEY);
 }
 
 // Resend's SDK returns { data, error } instead of throwing — turn errors into exceptions.
 async function sendResendEmailOrThrow(payload) {
-    const result = await getResend().emails.send(payload);
+    const result = await (await getResend()).emails.send(payload);
     if (result?.error) {
         const e = new Error(result.error.message || 'Email provider error.');
         e.statusCode = result.error.statusCode || result.error.status || null;
@@ -12965,7 +12968,7 @@ async function handlePasswordResetRequest(req, res) {
         const appUrl = buildAppUrl(req, origin);
         const resetLink = `${appUrl}/reset-password?token=${token}`;
 
-        const resend = getResend();
+        const resend = await getResend();
         await resend.emails.send({
             from: process.env.RESEND_FROM_EMAIL || 'Mebor AI <noreply@meboragents.com>',
             to: email,
