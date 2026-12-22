@@ -1882,7 +1882,6 @@
 
     // ── Human handoff: poll for agent replies ────────────────────────────────
     function startHumanPolling() {
-        if (!humanHandoffEnabled) return;
         endChatBtn.style.display = 'flex';
         if (humanPollTimer) return;
         humanSessionActive = true;
@@ -1901,7 +1900,7 @@
     }
 
     async function pollHumanMessages(isInitialReplay) {
-        if (!humanHandoffEnabled || !humanRequestId || humanPollInFlight) return;
+        if (!humanRequestId || humanPollInFlight) return;
         humanPollInFlight = true;
         try {
             const url = `https://comex-backend.vercel.app/api/human/poll?requestId=${encodeURIComponent(humanRequestId)}` +
@@ -2198,7 +2197,7 @@
         chatBox.scrollTop = chatBox.scrollHeight;
         saveSession();
 
-        if (humanHandoffEnabled && humanSessionActive && humanRequestId) {
+        if (humanSessionActive && humanRequestId) {
             try {
                 await fetch('https://comex-backend.vercel.app/api/human/send-message', {
                     method: 'POST',
@@ -2231,7 +2230,7 @@
 
             const data = res.data;
 
-            if (humanHandoffEnabled && data._humanRequested) {
+            if (data._humanRequested) {
                 const reply = data.answer || data.reply || "I've flagged this for our team — someone will join shortly.";
                 appendMsg(reply, false, { noRegenerate: true, noReport: true });
                 chatHistory.push({ role: 'assistant', content: reply });
@@ -2300,12 +2299,22 @@
         }
     }
 
+    // Check for a teammate taking over an active web conversation.
+    setInterval(async () => {
+        if (humanSessionActive || !win.classList.contains('cc-open')) return;
+        try {
+            const r = await fetch('https://comex-backend.vercel.app/api/helpdesk/web-state', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({businessId,conversationId})});
+            const d = await r.json();
+            if (d.requestId && !humanSessionActive) { humanRequestId=d.requestId; humanLastPollISO=null; humanRenderedIds=new Set(); startHumanPolling(); }
+        } catch (e) {}
+    }, 5000);
+
     // ── Restore this tab's conversation after a refresh ──────────────────────
     if (savedMessages.length) {
         welcomeCard.style.display = 'none';
         savedMessages.forEach(renderSaved);
     }
-    if (humanHandoffEnabled && humanSessionActive && humanRequestId) {
+    if (humanSessionActive && humanRequestId) {
         humanLastPollISO = null;
         startHumanPolling();
         pollHumanMessages(true);

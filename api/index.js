@@ -1,6 +1,7 @@
 import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
+import { createHelpdesk, procedureInstructions } from '../lib/helpdesk.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
 // Vercel Function configuration. Hobby plan clamps to 10s; Pro allows up to 60s.
@@ -52,6 +53,7 @@ const PUBLIC_ROUTE_PREFIXES = [
     '/api/config',
     '/api/models',
     '/api/human/',
+    '/api/helpdesk/web-state',
     '/api/report/submit',
     '/api/telegram/webhook/',
     '/api/google-chat/webhook',
@@ -3225,6 +3227,8 @@ export default async function handler(req, res) {
     if (path === '/api/company/employees/remove')         return handleCompanyEmployeeRemove(req, res);
     if (path === '/api/company/employees/disable')        return handleCompanyEmployeeDisable(req, res);
     if (path === '/api/company/employees/delete')         return handleCompanyEmployeeDelete(req, res);
+    if (path === '/api/helpdesk/web-state') return helpdesk.webState(req,res);
+    if (/^\/api\/helpdesk\/(list|detail|update|reply)$/.test(path)) return helpdesk.handle(req,res,path.split('/').pop());
     if (path === '/api/human/list')            return handleHumanList(req, res);
     if (path === '/api/human/connect')         return handleHumanConnect(req, res);
     if (path === '/api/human/send-message')    return handleHumanSendMessage(req, res);
@@ -3783,7 +3787,9 @@ async function processMetaJob(job) {
         const result = await generateBotReply({
             db, businessId: agent.id, userMsg: job.text.trim(), history,
             conversationId: `${job.channel}-${agent.id}-${job.senderId}`, source: job.channel,
+            helpdeskRoute: {assetId:job.assetId, recipientId:job.senderId, requestor:job.senderName || job.senderId},
         });
+        if (result?.meta?._helpdeskSilent) return;
         const replyText = result?.answer || "Sorry, I couldn't respond just now.";
 
         await sessionRef.set({
@@ -9691,7 +9697,46 @@ async function hasUserModeAccess(req, db, botData) {
     return ctx.ownerEmail === botData.owner;
 }
 
-async function generateBotReply({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false }) {
+const helpdesk = createHelpdesk({ getDb, verifyIdToken, resolveOwnerContext, ensureHumanRequest, sendMetaText });
+async function generateBotReply(options) {
+    const { db, businessId, userMsg, conversationId, source = 'web', userModeAccess } = options;
+    if (userModeAccess || !conversationId || !['web','whatsapp','instagram','messenger'].includes(source))
+        return generateBotReplyCore(options);
+    const session = await helpdesk.incoming(db, {businessId, source, conversationId, userMsg, route:options.helpdeskRoute});
+    if (!session) return generateBotReplyCore(options);
+    if (session.state.aiPaused) {
+        if (source === 'web') {
+            const requestId = session.state.requestId || await helpdesk.handoff(db, session);
+            return {answer:'A team member will help you here.',meta:{_humanRequested:true,_requestId:requestId}};
+        }
+        return {answer:'',meta:{_helpdeskSilent:true}};
+    }
+    let result;
+    try {
+        const history = session.state.hasHumanReply ? await helpdesk.context(session) : options.history;
+        result = await generateBotReplyCore({...options,history});
+    }
+    catch (err) { console.error('[Helpdesk/Reply]', err.message); result = {answer:"I couldn't complete that request. I'll flag it for our team.",meta:{_helpdeskEscalate:true}}; }
+    const requested = !!result.meta?._humanRequested;
+    const fallback = !requested && (!!result.meta?._helpdeskEscalate || (!result.meta?._pinned && (detectFallback(result.answer || '') || !!result.meta?._creditsExhausted || /wasn't able to complete that action|having trouble responding right now/i.test(result.answer || ''))));
+    const outcome = await helpdesk.finish(session, result, requested || fallback);
+    if (outcome.silent) {
+        if (source === 'web') {
+            const requestId = session.state.requestId || await helpdesk.handoff(db, session);
+            return {answer:'A team member will help you here.',meta:{_humanRequested:true,_requestId:requestId}};
+        }
+        return {answer:'',meta:{_helpdeskSilent:true}};
+    }
+    if (requested || fallback) {
+        if (result.meta?._requestId) await session.r.set({requestId:result.meta._requestId},{merge:true});
+        if (source === 'web') {
+            const requestId = result.meta?._requestId || await helpdesk.handoff(db, session);
+            return {...result,meta:{...result.meta,_humanRequested:true,_requestId:requestId}};
+        }
+    }
+    return result;
+}
+async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false }) {
     const convId = conversationId || `conv-${Date.now()}`;
     const meta = {};
 
@@ -9740,7 +9785,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
     let modelKey   = DEFAULT_MODEL_KEY;
     let subAgents  = [];
     let agentActionsList = [];
-    let pinnedQA = [], personality = 'default', toolsConfig = {};
+    let pinnedQA = [], procedures = [], personality = 'default', toolsConfig = {};
     let planLimits = resolvePlanLimits({});
     let calendlySlotsAccount = null;
     let ragMode = false, ragSummary = '', needsKnowledgeKick = false, stuffedFallback = '', ragIndexStale = false;
@@ -9761,6 +9806,7 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
         agentActionsList = Array.isArray(b.agentActions) ? b.agentActions.filter(a => a?.name && a?.url) : [];
         behaviorConfig = Object.assign(behaviorConfig, b.behaviorConfig || {});
         pinnedQA    = Array.isArray(b.pinnedQA) ? b.pinnedQA : [];
+        procedures = Array.isArray(b.procedures) ? b.procedures : [];
         personality = typeof b.personality === 'string' ? b.personality : 'default';
         toolsConfig = (b.toolsConfig && typeof b.toolsConfig === 'object') ? b.toolsConfig : {};
 
@@ -10173,9 +10219,18 @@ async function generateBotReply({ db, businessId, userMsg, history = [], convers
             + 'For "step" use the 0-based position of the current stage. Do not repeat a card you already showed unless asked. Never mention this syntax.';
     }
 
-    const agentActionToolDefs = buildAgentActionToolDefs(agentActionsList);
+    if (procedures.some(p=>p && p.enabled !== false)) {
+        const approved = pinnedQA.filter(p=>p?.q && p?.a).slice(0,100)
+            .map(p=>({question:String(p.q).slice(0,1000),answer:String(p.a).slice(0,4000)}));
+        if (approved.length) sysPrompt += '\n\n[PINNED ANSWERS]\nPrefer these approved answers for matching questions.\n' + JSON.stringify(approved.slice(0, 20).map(p=>({question:p.question.slice(0,500),answer:p.answer.slice(0,1000)})));
+    }
+    sysPrompt += procedureInstructions(procedures, agentActionsList, actionFunctionName);
+    const linkedIds = new Set(procedures.filter(p=>p && p.enabled !== false && p.webhookActionId).map(p=>p.webhookActionId));
+    const linkedActions = agentActionsList.filter(a=>linkedIds.has(a.id));
+    const procedureLoop = !toolsConfig.agentLoop && linkedActions.length > 0;
+    const agentActionToolDefs = buildAgentActionToolDefs(procedureLoop ? linkedActions : agentActionsList);
     const _builtinDefs = buildBuiltinToolDefs(toolsConfig);
-    const _agentEligible = !!toolsConfig.agentLoop
+    const _agentEligible = (!!toolsConfig.agentLoop || procedureLoop)
         && AGENT_CAPABLE_MODELS.has(modelKey)
         && !isBookingConversation
         && (_builtinDefs.length + agentActionToolDefs.length) > 0;
@@ -12533,6 +12588,7 @@ async function handleHumanSendMessage(req, res) {
     try {
         const now = new Date().toISOString();
         await access.ref.collection('messages').add({ sender, text: String(text), agentEmail: agentEmail || null, createdAt: now });
+        await helpdesk.mirrorHumanRequest(getDb(), access.data, sender === 'user' ? 'customer' : 'human', text).catch(e=>console.warn('[Helpdesk mirror]',e.message));
 
         if (sender === 'user' && access.data.ownerEmail) {
             sendFCMToUser(access.data.ownerEmail, {
@@ -12587,6 +12643,7 @@ async function handleHumanClose(req, res) {
     try {
         const now = new Date().toISOString();
         await access.ref.set({ status: 'closed', updatedAt: now }, { merge: true });
+        await helpdesk.closeHumanRequest(getDb(), access.data, requestId).catch(e=>console.warn('[Helpdesk close]',e.message));
 
         const message = closedBy === 'user'
             ? 'The visitor ended this conversation.'
