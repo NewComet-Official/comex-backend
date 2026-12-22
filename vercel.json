@@ -1,38 +1,12 @@
 {
   "version": 2,
   "routes": [
-    {
-      "source": "/",
-      "headers": { "Location": "/home" },
-      "status": 301
-    },
-    { "source": "/widget.js",
-    "dest": "/public/widget.js"
-    },
-    {
-      "source": "/api/(.*)",
-      "dest": "/api/index.js"
-    },
+    { "src": "/docs/?", "status": 308, "headers": { "Location": "/support" } },
+    { "src": "/widget.js", "dest": "/public/widget.js" },
+    { "src": "/api/(.*)", "dest": "/api/index.js" },
+    { "src": "/(home)?", "dest": "/index.html" },
+    { "src": "/(features|pricing|support|developer|terms|privacy)/?", "dest": "/$1.html" },
     { "handle": "filesystem" },
-    {
-      "source": "/dashboard/testing/(.*)",
-      "dest": "/index.html"
-    },
-    {
-      "source": "/dashboard/(.*)",
-      "dest": "/index.html"
-    },
-    {
-      "source": "/recycle-bin",
-      "dest": "/index.html"
-    },
-    {
-      "source": "/(dashboard|new-deployment|third-party-integrations|analytics|reports|human-dashboard|employee-dashboard|settings|home)",
-      "dest": "/index.html"
-    },
-    {
-      "source": "/(.*)",
-      "dest": "/index.html"
-    }
+    { "src": "/(.*)", "dest": "/app.html" }
   ]
 }
