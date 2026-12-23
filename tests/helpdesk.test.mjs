@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHelpdesk, procedureInstructions} from '../lib/helpdesk.js';
+import {createHelpdesk, procedureInstructions, publicAgentProfile} from '../lib/helpdesk.js';
 
 function memoryDb() {
   const data=new Map(); let seq=0;
@@ -54,3 +54,30 @@ test('web takeover creates a live request and delivers a human message',async()=
   assert.equal((await hd.webState({method:'POST',body:{businessId:'bot',conversationId:'c'}},response())).requestId,null);
 });
 
+
+test('name collection updates the requestor and preserves earlier messages',async()=>{
+  const db=memoryDb();await db.collection('user_bots').doc('bot').set({owner:'owner',name:'Bot'});
+  let handoffArgs;
+  const hd=createHelpdesk({getDb:()=>db,verifyIdToken:async()=>({email:'owner'}),resolveOwnerContext:async()=>({ownerEmail:'owner'}),ensureHumanRequest:async(_db,args)=>{handoffArgs=args;return {requestId:'req'};}});
+  const first=await hd.incoming(db,{businessId:'bot',source:'web',conversationId:'conv-id',userMsg:'Please help'});
+  assert.equal(first.state.requestor,'Website visitor');
+  await hd.askName(first,{answer:'What name should I use?'});
+  const next=await hd.incoming(db,{businessId:'bot',source:'web',conversationId:'conv-id',userMsg:'My name is Alex Smith'});
+  assert.equal(next.state.awaitingCustomerName,true);
+  assert.equal(await hd.receiveName(next,'My name is Alex Smith'),true);
+  await hd.finish(next,null,true);await hd.handoff(db,next);
+  assert.equal(handoffArgs.customerName,'Alex Smith');
+  const history=await hd.previousWebMessages(db,{businessId:'bot',conversationId:'conv-id',createdAt:'9999'});
+  assert.deepEqual(history.map(m=>m.sender),['user','bot','user']);
+});
+test('web replies include the employee profile and a single join event',async()=>{
+  const db=memoryDb();await db.collection('user_bots').doc('bot').set({owner:'owner'});
+  await db.collection('users').doc('owner').set({displayName:'Alex Smith',logoBase64:'data:image/png;base64,abc'});
+  assert.deepEqual(await publicAgentProfile(db,'owner'),{name:'Alex',photo:'data:image/png;base64,abc'});
+  const hd=createHelpdesk({getDb:()=>db,verifyIdToken:async()=>({email:'owner'}),resolveOwnerContext:async()=>({ownerEmail:'owner'}),ensureHumanRequest:async()=>({requestId:'req'})});
+  const s=await hd.incoming(db,{businessId:'bot',source:'web',conversationId:'c',userMsg:'Hi'});
+  for(const text of ['Hello','Anything else?']) await hd.handle({method:'POST',body:{id:s.r.id,text}},response(),'reply');
+  const d=await hd.handle({method:'POST',body:{id:s.r.id}},response(),'detail');
+  assert.deepEqual(d.messages.map(m=>m.role),['customer','system','human','human']);
+  assert.equal(d.messages[1].text,'---Alex Joined---');assert.equal(d.messages[2].agentPhoto,'data:image/png;base64,abc');
+});

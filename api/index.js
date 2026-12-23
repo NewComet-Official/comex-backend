@@ -1,7 +1,7 @@
 import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
-import { createHelpdesk, procedureInstructions } from '../lib/helpdesk.js';
+import { createHelpdesk, procedureInstructions, publicAgentProfile } from '../lib/helpdesk.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
 // Vercel Function configuration. Hobby plan clamps to 10s; Pro allows up to 60s.
@@ -9698,12 +9698,32 @@ async function hasUserModeAccess(req, db, botData) {
 }
 
 const helpdesk = createHelpdesk({ getDb, verifyIdToken, resolveOwnerContext, ensureHumanRequest, sendMetaText });
+async function notifyHelpdeskHandoff(db, session, explicit) {
+    const s=session.state, lastMessage=s.handoffReason || s.lastMessage;
+    await notifyOwnerAndEmployees(db,s.owner,buildHumanRequestNotification(s.botName,lastMessage))
+        .catch(e=>console.error('[Human/FCM]',e.message));
+    if (explicit) await Promise.race([
+        escalateToZendesk(db,{ownerEmail:s.owner,businessId:s.businessId,botName:s.botName,conversationId:s.conversationId,source:s.channel,lastMessage}),
+        new Promise(r=>setTimeout(r,7000))
+    ]).catch(e=>console.error('[Human/Zendesk]',e.message));
+}
 async function generateBotReply(options) {
     const { db, businessId, userMsg, conversationId, source = 'web', userModeAccess } = options;
     if (userModeAccess || !conversationId || !['web','whatsapp','instagram','messenger'].includes(source))
         return generateBotReplyCore(options);
     const session = await helpdesk.incoming(db, {businessId, source, conversationId, userMsg, route:options.helpdeskRoute});
     if (!session) return generateBotReplyCore(options);
+    if (session.state.awaitingCustomerName) {
+        if (!await helpdesk.receiveName(session, userMsg)) {
+            const answer = 'What name should I put on your support ticket? You can also say skip.';
+            await helpdesk.askName(session, {answer});
+            return {answer,meta:{}};
+        }
+        await helpdesk.finish(session, null, true);
+        const requestId = await helpdesk.handoff(db, session);
+        await notifyHelpdeskHandoff(db,session,session.state.explicitHandoff);
+        return {answer:'Thanks. I’ve flagged this for our team.',meta:source==='web'?{_humanRequested:true,_requestId:requestId}:{}};
+    }
     if (session.state.aiPaused) {
         if (source === 'web') {
             const requestId = session.state.requestId || await helpdesk.handoff(db, session);
@@ -9714,11 +9734,17 @@ async function generateBotReply(options) {
     let result;
     try {
         const history = session.state.hasHumanReply ? await helpdesk.context(session) : options.history;
-        result = await generateBotReplyCore({...options,history});
+        result = await generateBotReplyCore({...options,history,deferHandoff:true});
     }
     catch (err) { console.error('[Helpdesk/Reply]', err.message); result = {answer:"I couldn't complete that request. I'll flag it for our team.",meta:{_helpdeskEscalate:true}}; }
     const requested = !!result.meta?._humanRequested;
     const fallback = !requested && (!!result.meta?._helpdeskEscalate || (!result.meta?._pinned && (detectFallback(result.answer || '') || !!result.meta?._creditsExhausted || /wasn't able to complete that action|having trouble responding right now/i.test(result.answer || ''))));
+    if ((requested || fallback) && !session.state.customerName && !options.helpdeskRoute?.requestor) {
+        const answer = 'I’ll connect you with our team. What name should I put on your support ticket? You can also say skip.';
+        await session.r.set({explicitHandoff:!!result.meta?._explicitHandoff,handoffReason:session.state.lastMessage},{merge:true});
+        await helpdesk.askName(session, {answer});
+        return {answer,meta:{}};
+    }
     const outcome = await helpdesk.finish(session, result, requested || fallback);
     if (outcome.silent) {
         if (source === 'web') {
@@ -9728,6 +9754,8 @@ async function generateBotReply(options) {
         return {answer:'',meta:{_helpdeskSilent:true}};
     }
     if (requested || fallback) {
+        if (!result.answer) result.answer='I’ve flagged this for our team. Someone will help you shortly.';
+        await notifyHelpdeskHandoff(db,session,!!result.meta?._explicitHandoff);
         if (result.meta?._requestId) await session.r.set({requestId:result.meta._requestId},{merge:true});
         if (source === 'web') {
             const requestId = result.meta?._requestId || await helpdesk.handoff(db, session);
@@ -9736,7 +9764,7 @@ async function generateBotReply(options) {
     }
     return result;
 }
-async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false }) {
+async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false, deferHandoff = false }) {
     const convId = conversationId || `conv-${Date.now()}`;
     const meta = {};
 
@@ -9917,6 +9945,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     }
 
     const wantsHuman = humanHandoffEnabled && source !== 'zendesk' && /speak to human support|connect (me )?(to )?(a )?human|talk to (a )?(human|person|someone|agent|representative)|(human|real) (agent|person)|customer service rep|talk to (someone|somebody) real/i.test(userMsg);
+    if (wantsHuman && deferHandoff) return {answer:'',meta:{_humanRequested:true,_explicitHandoff:true}};
     if (wantsHuman) {
         try {
             const { requestId } = await ensureHumanRequest(db, {
@@ -12447,7 +12476,7 @@ function humanRequestId(businessId, conversationId, suffix) {
     return suffix ? `${businessId}__${conversationId}__${suffix}` : `${businessId}__${conversationId}`;
 }
 
-async function ensureHumanRequest(db, { businessId, botName, ownerEmail, conversationId, lastMessage }) {
+async function ensureHumanRequest(db, { businessId, botName, ownerEmail, conversationId, lastMessage, customerName }) {
     const baseId = humanRequestId(businessId, conversationId);
     const ref = db.collection('human_requests').doc(baseId);
     const snap = await ref.get();
@@ -12456,7 +12485,7 @@ async function ensureHumanRequest(db, { businessId, botName, ownerEmail, convers
 
     if (!snap.exists) {
         await ref.set({
-            businessId, botName, ownerEmail, conversationId,
+            businessId, botName, ownerEmail, conversationId, customerName:customerName || 'Customer',
             status: 'pending', agentEmail: null,
             lastMessage: lastMessage || '', createdAt: now, updatedAt: now, expiresAt,
         });
@@ -12469,7 +12498,7 @@ async function ensureHumanRequest(db, { businessId, botName, ownerEmail, convers
         const newId  = humanRequestId(businessId, conversationId, Date.now());
         const newRef = db.collection('human_requests').doc(newId);
         await newRef.set({
-            businessId, botName, ownerEmail, conversationId,
+            businessId, botName, ownerEmail, conversationId, customerName:customerName || 'Customer',
             status: 'pending', agentEmail: null,
             lastMessage: lastMessage || '', createdAt: now, updatedAt: now, expiresAt,
         });
@@ -12478,6 +12507,7 @@ async function ensureHumanRequest(db, { businessId, botName, ownerEmail, convers
 
     await ref.set({
         lastMessage: lastMessage || existing.lastMessage || '',
+        ...(customerName?{customerName}:{}),
         updatedAt: now,
         expiresAt,
     }, { merge: true });
@@ -12563,7 +12593,14 @@ async function handleHumanConnect(req, res) {
             return res.status(409).json({ success: false, message: `Already being handled by ${existing.agentEmail}.` });
         }
 
-        await access.ref.set({ status: 'active', agentEmail, updatedAt: new Date().toISOString() }, { merge: true });
+        const profile=await publicAgentProfile(getDb(),agentEmail);
+        const stamp=new Date().toISOString();
+        if (existing.status!=='active' || existing.agentEmail!==agentEmail) {
+            const join={sender:'agent',text:`---${profile.name} Joined---`,isSystem:true,isJoin:true,agentName:profile.name,createdAt:stamp};
+            await access.ref.collection('messages').add(join);
+            await helpdesk.mirrorHumanRequest(getDb(),existing,'system',join.text,{agentName:profile.name}).catch(e=>console.warn('[Helpdesk mirror]',e.message));
+        }
+        await access.ref.set({ status: 'active', agentEmail, agentName:profile.name, agentPhoto:profile.photo, updatedAt: stamp }, { merge: true });
         return res.json({ success: true });
     } catch (err) {
         console.error('[Human/Connect]', err.message);
@@ -12587,8 +12624,10 @@ async function handleHumanSendMessage(req, res) {
 
     try {
         const now = new Date().toISOString();
-        await access.ref.collection('messages').add({ sender, text: String(text), agentEmail: agentEmail || null, createdAt: now });
-        await helpdesk.mirrorHumanRequest(getDb(), access.data, sender === 'user' ? 'customer' : 'human', text).catch(e=>console.warn('[Helpdesk mirror]',e.message));
+        const profile=sender==='agent'?await publicAgentProfile(getDb(),agentEmail || access.auth?.email):null;
+        const extra=profile?{agentName:profile.name,agentPhoto:profile.photo}:{};
+        await access.ref.collection('messages').add({ sender, text: String(text), agentEmail: agentEmail || null, ...extra, createdAt: now });
+        await helpdesk.mirrorHumanRequest(getDb(), access.data, sender === 'user' ? 'customer' : 'human', text,extra).catch(e=>console.warn('[Helpdesk mirror]',e.message));
 
         if (sender === 'user' && access.data.ownerEmail) {
             sendFCMToUser(access.data.ownerEmail, {
@@ -12619,10 +12658,10 @@ async function handleHumanPoll(req, res) {
         if (sinceTs) msgQuery = access.ref.collection('messages').where('createdAt', '>', sinceTs).orderBy('createdAt', 'asc').limit(200);
 
         const msgSnap = await msgQuery.get();
-        const messages = [];
+        const messages = sinceTs ? [] : await helpdesk.previousWebMessages(getDb(),access.data);
         msgSnap.forEach(d => messages.push({ id: d.id, ...d.data() }));
 
-        return res.json({ success: true, status: access.data.status, agentEmail: access.data.agentEmail || null, messages });
+        return res.json({ success: true, status: access.data.status, agentEmail: access.data.agentEmail || null, agentName:access.data.agentName || null, agentPhoto:access.data.agentPhoto || '', customerName:access.data.customerName || null, messages });
     } catch (err) {
         console.error('[Human/Poll]', err.message);
         return res.status(500).json({ success: false, message: err.message });
