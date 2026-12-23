@@ -71,12 +71,14 @@ function isPublicRoute(path) {
 }
 
 function cors(req, res, path) {
+    res.setHeader('Access-Control-Max-Age', '600'); // skip the repeat preflight on every poll
     const origin = req.headers.origin;
     const allowed = getAllowedOrigins();
 
     if (isPublicRoute(path || '')) {
         // Public widget / webhook routes: allow any origin, no credentials.
         res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Max-Age', '600');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-worker-secret, x-whop-signature, x-telegram-bot-api-secret-token, x-zendesk-webhook-signature, x-zendesk-webhook-signature-timestamp');
         return;
@@ -9708,10 +9710,29 @@ async function notifyHelpdeskHandoff(db, session, explicit) {
     ]).catch(e=>console.error('[Human/Zendesk]',e.message));
 }
 async function generateBotReply(options) {
+    const box = {};
+    const result = await generateBotReplyRouted(options, box);
+    if (box.session?.r) await finishTicket(options, box.session, result).catch(e => console.warn('[TicketTitle]', e.message));
+    return result;
+}
+
+// Remembers which ticket a live chat belongs to, and gives the ticket an AI title.
+async function finishTicket(options, session, result) {
+    const { db, userMsg } = options;
+    const requestId = result?.meta?._requestId || session.state.requestId;
+    if (requestId) await db.collection('human_requests').doc(requestId).set({ ticketPath: session.r.path }, { merge: true });
+    if (session.state.aiTitled) return;
+    const past = await helpdesk.context(session).catch(() => options.history) || [];
+    const texts = past.filter(m => m.role === 'user').map(m => m.content || m.text);
+    await titleTicket(session.r, [...new Set([...texts, userMsg])], session.state.customerName);
+}
+
+async function generateBotReplyRouted(options, box) {
     const { db, businessId, userMsg, conversationId, source = 'web', userModeAccess } = options;
     if (userModeAccess || !conversationId || !['web','whatsapp','instagram','messenger'].includes(source))
         return generateBotReplyCore(options);
     const session = await helpdesk.incoming(db, {businessId, source, conversationId, userMsg, route:options.helpdeskRoute});
+    if (session) box.session = session;
     if (!session) return generateBotReplyCore(options);
     if (session.state.awaitingCustomerName) {
         if (!await helpdesk.receiveName(session, userMsg)) {
@@ -12514,21 +12535,63 @@ async function ensureHumanRequest(db, { businessId, botName, ownerEmail, convers
     return { requestId: baseId };
 }
 
-async function requireHumanRequestAccess(db, req, res, requestId, { visitorOk = false } = {}) {
-    const user = await verifyIdToken(req);
+// 60s cache so live-chat polling doesn't repeat the revocation check and profile reads every second.
+const hcCache = new Map();
+async function hcCached(key, load) {
+    const hit = hcCache.get(key);
+    if (hit && hit.until > Date.now()) return hit.value;
+    const value = await load();
+    if (hcCache.size > 2000) hcCache.clear();
+    if (value) hcCache.set(key, { value, until: Date.now() + 60000 });
+    return value;
+}
+
+// ── AI ticket titles (2-5 words) ──
+const TITLE_SKIP_RE = /^(hi+|hello|hey|test(ing)?|ok(ay)?|yes|no|skip|thanks?( you)?)[.!\s]*$|speak to human|(talk|connect).{0,20}(human|person|agent)/i;
+async function titleTicket(ticketRef, texts, customerName) {
+    const text = texts.map(t => String(t || '').trim())
+        .filter(t => t.length > 3 && !TITLE_SKIP_RE.test(t) && t !== customerName)
+        .join('\n').slice(0, 600);
+    if (!text) return null;
+    try {
+        const msg = await Promise.race([
+            callLLM({
+                modelKey: process.env.TITLE_MODEL_KEY || 'mistral-nemo',
+                messages: [
+                    { role: 'system', content: "Write a support ticket title of 2 to 5 words naming the customer's issue, in their language. Reply with only the title. No quotes or punctuation. Do not copy a greeting." },
+                    { role: 'user', content: text },
+                ],
+                maxTokens: 24, temperature: 0.3,
+            }),
+            new Promise(r => setTimeout(() => r(null), 2500)),
+        ]);
+        const title = String(msg?.content || '').split('\n')[0].replace(/^\s*title\s*:\s*/i, '')
+            .replace(/["'“”*#`.!?:]/g, '').trim().split(/\s+/).slice(0, 5).join(' ').slice(0, 60);
+        if (title.split(' ').length < 2) return null;
+        await ticketRef.set({ subject: title, aiTitled: true }, { merge: true });
+        return title;
+    } catch (e) { console.warn('[TicketTitle]', e.message); return null; }
+}
+
+async function requireHumanRequestAccess(db, req, res, requestId, { visitorOk = false, fast = false } = {}) {
+    const header = req.headers.authorization;
+    const userP = fast && header ? hcCached('t:' + header, () => verifyIdToken(req)) : verifyIdToken(req);
+    const snapP = db.collection('human_requests').doc(String(requestId)).get();
+    snapP.catch(() => {});
+    const user = await userP;
     if (!user && !visitorOk) {
         res.status(401).json({ success: false, message: 'Authentication required.' });
         return null;
     }
     const ref = db.collection('human_requests').doc(String(requestId));
-    const snap = await ref.get();
+    const snap = await snapP;
     if (!snap.exists) {
         res.status(404).json({ success: false, message: 'Request not found.' });
         return null;
     }
     const data = snap.data();
     if (user) {
-        const ctx = await resolveOwnerContext(db, user.email);
+        const ctx = fast ? await hcCached('o:' + user.email, () => resolveOwnerContext(db, user.email)) : await resolveOwnerContext(db, user.email);
         const allowed = data.ownerEmail === user.email ||
                         data.ownerEmail === ctx.ownerEmail ||
                         data.agentEmail === user.email;
@@ -12626,13 +12689,13 @@ async function handleHumanConnect(req, res) {
 
 async function handleHumanSendMessage(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { requestId, sender, text, agentEmail } = req.body || {};
+    const { requestId, sender, text, agentEmail, clientId } = req.body || {};
     if (!requestId || !sender || !text)
         return res.status(400).json({ success: false, message: 'Missing requestId, sender, or text.' });
     if (!['user', 'agent'].includes(sender))
         return res.status(400).json({ success: false, message: 'sender must be "user" or "agent".' });
 
-    const access = await requireHumanRequestAccess(getDb(), req, res, requestId, { visitorOk: true });
+    const access = await requireHumanRequestAccess(getDb(), req, res, requestId, { visitorOk: true, fast: true });
     if (access && access.visitor && sender !== 'user') {
         return res.status(403).json({ success: false, message: 'Visitors can only send user messages.' });
     }
@@ -12640,10 +12703,10 @@ async function handleHumanSendMessage(req, res) {
 
     try {
         const now = new Date().toISOString();
-        const profile=sender==='agent'?await publicAgentProfile(getDb(),agentEmail || access.auth?.email):null;
+        const profile=sender==='agent'?await hcCached('p:' + (agentEmail || access.auth?.email), () => publicAgentProfile(getDb(), agentEmail || access.auth?.email)):null;
         const extra=profile?{agentName:profile.name,agentPhoto:profile.photo}:{};
-        await access.ref.collection('messages').add({ sender, text: String(text), agentEmail: agentEmail || null, ...extra, createdAt: now });
-        await helpdesk.mirrorHumanRequest(getDb(), access.data, sender === 'user' ? 'customer' : 'human', text,extra).catch(e=>console.warn('[Helpdesk mirror]',e.message));
+        const added = await access.ref.collection('messages').add({ sender, text: String(text), agentEmail: agentEmail || null, ...extra, ...(clientId ? { clientId: String(clientId).slice(0, 40) } : {}), createdAt: now });
+        const mirrored = helpdesk.mirrorHumanRequest(getDb(), access.data, sender === 'user' ? 'customer' : 'human', text,extra).catch(e=>console.warn('[Helpdesk mirror]',e.message));
 
         if (sender === 'user' && access.data.ownerEmail) {
             sendFCMToUser(access.data.ownerEmail, {
@@ -12654,8 +12717,15 @@ async function handleHumanSendMessage(req, res) {
             }).catch(() => {});
         }
 
-        await access.ref.set({ lastMessage: text, updatedAt: now }, { merge: true });
-        return res.json({ success: true, wasClosed: access.data.status === 'closed' });
+        const titled = sender === 'user' && access.data.ticketPath && !access.data.aiTitled
+            ? mirrored.then(async () => {
+                const ticket = getDb().doc(access.data.ticketPath);
+                const done = (await ticket.get()).data()?.aiTitled || await titleTicket(ticket, [text], access.data.customerName);
+                if (done) await access.ref.set({ aiTitled: true }, { merge: true });
+            }).catch(e => console.warn('[TicketTitle]', e.message))
+            : null;
+        await Promise.all([mirrored, titled, access.ref.set({ lastMessage: text, updatedAt: now }, { merge: true })]);
+        return res.json({ success: true, id: added.id, wasClosed: access.data.status === 'closed' });
     } catch (err) {
         console.error('[Human/SendMessage]', err.message);
         return res.status(500).json({ success: false, message: err.message });
@@ -12666,18 +12736,21 @@ async function handleHumanPoll(req, res) {
     const { requestId, sinceTs } = req.query;
     if (!requestId) return res.status(400).json({ success: false, message: 'Missing requestId.' });
 
-    const access = await requireHumanRequestAccess(getDb(), req, res, requestId, { visitorOk: true });
+    const access = await requireHumanRequestAccess(getDb(), req, res, requestId, { visitorOk: true, fast: true });
     if (!access) return;
 
     try {
         let msgQuery = access.ref.collection('messages').orderBy('createdAt', 'asc').limit(200);
         if (sinceTs) msgQuery = access.ref.collection('messages').where('createdAt', '>', sinceTs).orderBy('createdAt', 'asc').limit(200);
 
-        const msgSnap = await msgQuery.get();
-        const messages = sinceTs ? [] : await helpdesk.previousWebMessages(getDb(),access.data);
+        const [msgSnap, messages, ticket] = await Promise.all([
+            msgQuery.get(),
+            sinceTs ? [] : helpdesk.previousWebMessages(getDb(), access.data),
+            !sinceTs && access.data.ticketPath ? getDb().doc(access.data.ticketPath).get().catch(() => null) : null,
+        ]);
         msgSnap.forEach(d => messages.push({ id: d.id, ...d.data() }));
 
-        return res.json({ success: true, status: access.data.status, agentEmail: access.data.agentEmail || null, agentName:access.data.agentName || null, agentPhoto:access.data.agentPhoto || '', customerName:access.data.customerName || null, messages });
+        return res.json({ success: true, ticketNo: ticket?.data()?.ticketNo || null, status: access.data.status, agentEmail: access.data.agentEmail || null, agentName:access.data.agentName || null, agentPhoto:access.data.agentPhoto || '', customerName:access.data.customerName || null, messages });
     } catch (err) {
         console.error('[Human/Poll]', err.message);
         return res.status(500).json({ success: false, message: err.message });
