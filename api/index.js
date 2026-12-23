@@ -12579,6 +12579,21 @@ async function handleHumanList(req, res) {
     }
 }
 
+// Role and company shown on the customer's "just joined" card.
+async function agentJoinDetails(db, email) {
+    try {
+        const user = (await db.collection('users').doc(email).get()).data() || {};
+        const employee = user.accountType === 'employee';
+        const slug = employee ? user.employeeOf : user.companyUsername;
+        let company = slug ? '@' + slug : '';
+        if (slug) company = (await db.collection('companies').doc(slug).get()).data()?.displayUsername || company;
+        return { agentRole: employee ? 'Employee' : 'Owner', agentCompany: company };
+    } catch (e) {
+        console.warn('[Human/JoinCard]', e.message);
+        return { agentRole: 'Team member', agentCompany: '' };
+    }
+}
+
 async function handleHumanConnect(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
     const { requestId, agentEmail } = req.body || {};
@@ -12596,7 +12611,8 @@ async function handleHumanConnect(req, res) {
         const profile=await publicAgentProfile(getDb(),agentEmail);
         const stamp=new Date().toISOString();
         if (existing.status!=='active' || existing.agentEmail!==agentEmail) {
-            const join={sender:'agent',text:`---${profile.name} Joined---`,isSystem:true,isJoin:true,agentName:profile.name,createdAt:stamp};
+            const card = await agentJoinDetails(getDb(), agentEmail);
+            const join={sender:'agent',text:`---${profile.name} Joined---`,isSystem:true,isJoin:true,agentName:profile.name,agentPhoto:profile.photo||'',...card,createdAt:stamp};
             await access.ref.collection('messages').add(join);
             await helpdesk.mirrorHumanRequest(getDb(),existing,'system',join.text,{agentName:profile.name}).catch(e=>console.warn('[Helpdesk mirror]',e.message));
         }
