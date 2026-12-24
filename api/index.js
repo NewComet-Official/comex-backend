@@ -3139,7 +3139,7 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
 // ════════════════════════════════════════════════════════════════════════════
 
     
-const handleMcp = createMcp({ getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
+const handleMcp = createMcp({ helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
 
 export default async function handler(req, res) {
     const path = req.url.split('?')[0].replace(/\/$/, '');
