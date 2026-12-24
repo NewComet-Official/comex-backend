@@ -188,7 +188,7 @@ async function resolveOwnerContext(db, email) {
  * destructive, billing or integration-management route.
  */
 async function requireAuth(req, res, { matches = [], allowUnverified = false, ownerOnly = false } = {}) {
-    const user = await verifyIdToken(req);
+    const user = req.mcpUser || await verifyIdToken(req); // mcpUser is only set in-process by lib/mcp.js
     if (!user) {
         res.status(401).json({ success: false, message: 'Authentication required.' });
         return null;
@@ -3139,7 +3139,7 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
 // ════════════════════════════════════════════════════════════════════════════
 
     
-const handleMcp = createMcp({ helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
+const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
 
 export default async function handler(req, res) {
     const path = req.url.split('?')[0].replace(/\/$/, '');
