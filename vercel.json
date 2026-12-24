@@ -3,6 +3,10 @@
   "routes": [
     { "src": "/docs/?", "status": 308, "headers": { "Location": "/support" } },
     { "src": "/widget.js", "dest": "/public/widget.js" },
+    { "src": "/api/mcp/?", "has": [{ "type": "host", "value": "meboragents.com" }], "dest": "https://comex-backend.vercel.app/api/mcp" },
+    { "src": "/api/mcp/(.*)", "has": [{ "type": "host", "value": "meboragents.com" }], "dest": "https://comex-backend.vercel.app/api/mcp/$1" },
+    { "src": "/\\.well-known/oauth-protected-resource(/api/mcp)?", "has": [{ "type": "host", "value": "meboragents.com" }], "dest": "https://comex-backend.vercel.app/api/mcp/meta/resource" },
+    { "src": "/\\.well-known/oauth-authorization-server", "has": [{ "type": "host", "value": "meboragents.com" }], "dest": "https://comex-backend.vercel.app/api/mcp/meta/server" },
     { "src": "/api/(.*)", "dest": "/api/index.js" },
     { "src": "/(home)?", "dest": "/index.html" },
     { "src": "/(features|pricing|support|developer|terms|privacy)/?", "dest": "/$1.html" },

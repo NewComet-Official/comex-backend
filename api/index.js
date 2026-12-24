@@ -2,6 +2,7 @@ import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
 import { createHelpdesk, procedureInstructions, publicAgentProfile } from '../lib/helpdesk.js';
+import { createMcp } from '../lib/mcp.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
 // Vercel Function configuration. Hobby plan clamps to 10s; Pro allows up to 60s.
@@ -3138,8 +3139,11 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
 // ════════════════════════════════════════════════════════════════════════════
 
     
+const handleMcp = createMcp({ getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
+
 export default async function handler(req, res) {
     const path = req.url.split('?')[0].replace(/\/$/, '');
+    if (path === '/api/mcp' || path.startsWith('/api/mcp/')) return handleMcp(req, res, path);
     cors(req, res, path);
     if (req.method === 'OPTIONS') return res.status(200).end();
 
