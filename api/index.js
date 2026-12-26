@@ -1,7 +1,7 @@
 import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
-import { createHelpdesk, publicAgentProfile, limitImages } from '../lib/helpdesk.js';
+import { createHelpdesk, publicAgentProfile, limitImages, isTicket } from '../lib/helpdesk.js';
 import { procedureInstructions, usesBuiltinActions, linkedActionIds, takeProcedureMarkers } from '../lib/procedures.js';
 import { createMcp } from '../lib/mcp.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
@@ -3140,6 +3140,253 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
 // ════════════════════════════════════════════════════════════════════════════
 
     
+// ════════════════════════════════════════════════════════════════════════════
+// ZAPIER — MeborAgents as an OAuth 2.0 provider
+//   zapier_auth_codes/{sha256(code)}  single-use, 5 minute authorization codes
+//   zapier_connections/{uid}          live grant; deleting it revokes every token
+// Env: ZAPIER_CLIENT_ID, ZAPIER_CLIENT_SECRET, ZAPIER_OAUTH_SECRET, ZAPIER_REDIRECT_URI
+// ════════════════════════════════════════════════════════════════════════════
+const ZAPIER_ACCESS_TTL = 3600;
+const ZAPIER_REFRESH_TTL = 180 * 24 * 3600;
+const ZAPIER_PLANS = ['teamplus', 'enterprise'];
+const ZAPIER_PLAN_MESSAGE = 'Zapier needs the Team+ plan or higher.';
+
+// Checked on every use, so a downgrade stops access and an upgrade restores it without reconnecting.
+async function zapierPlanOk(email) {
+    const { ownerProfile } = await resolveOwnerContext(getDb(), email);
+    return ZAPIER_PLANS.includes(resolvePlanLimits(ownerProfile).tier);
+}
+
+const zapierConfigured = () => ['ZAPIER_CLIENT_ID', 'ZAPIER_CLIENT_SECRET', 'ZAPIER_OAUTH_SECRET', 'ZAPIER_REDIRECT_URI'].every(k => !!process.env[k]);
+const zapierHash = v => crypto.createHash('sha256').update(String(v)).digest('hex');
+const zapierSafeEqual = (a, b) => crypto.timingSafeEqual(Buffer.from(zapierHash(a)), Buffer.from(zapierHash(b)));
+const zapierHmac = data => crypto.createHmac('sha256', process.env.ZAPIER_OAUTH_SECRET).update(data).digest('base64url');
+
+function zapierSignJwt(payload, ttl) {
+    const now = Math.floor(Date.now() / 1000);
+    const enc = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+    const data = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ ...payload, iat: now, exp: now + ttl, jti: crypto.randomUUID() })}`;
+    return `${data}.${zapierHmac(data)}`;
+}
+
+function zapierReadJwt(token, type) {
+    const [h, p, sig, extra] = String(token || '').split('.');
+    if (!h || !p || !sig || extra || !zapierSafeEqual(sig, zapierHmac(`${h}.${p}`))) return null;
+    try {
+        const c = JSON.parse(Buffer.from(p, 'base64url').toString('utf-8'));
+        return c.type === type && c.exp > Date.now() / 1000 ? c : null;
+    } catch { return null; }
+}
+
+// Vercel parses JSON and urlencoded bodies itself; this also covers a raw string/Buffer.
+function zapierBody(req) {
+    try {
+        let b = req.body || {};
+        if (Buffer.isBuffer(b)) b = b.toString('utf-8');
+        if (typeof b !== 'string') return b;
+        return b.trim().startsWith('{') ? JSON.parse(b) : Object.fromEntries(new URLSearchParams(b));
+    } catch { return {}; }
+}
+
+// Signature, expiry, revocation and account status, all in one place.
+async function zapierCheckGrant(token, type) {
+    const claims = zapierReadJwt(token, type);
+    if (!claims) return null;
+    const snap = await getDb().collection('zapier_connections').doc(claims.uid).get();
+    if (!snap.exists || snap.data().grantId !== claims.gid) return null;
+    try {
+        const account = await getAuthAdmin().getUser(claims.uid);
+        if (account.disabled) return null;
+        return { uid: claims.uid, gid: claims.gid, email: (account.email || claims.email).toLowerCase() };
+    } catch (e) {
+        if (e.code === 'auth/user-not-found') return null;
+        throw e;
+    }
+}
+
+function zapierTokens({ uid, email, gid }) {
+    return {
+        access_token: zapierSignJwt({ uid, email, gid, type: 'access' }, ZAPIER_ACCESS_TTL),
+        refresh_token: zapierSignJwt({ uid, email, gid, type: 'refresh' }, ZAPIER_REFRESH_TTL),
+        token_type: 'Bearer',
+        expires_in: ZAPIER_ACCESS_TTL,
+    };
+}
+
+async function handleZapierAuthorize(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false, message: 'Method not allowed.' });
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const { client_id, redirect_uri, state } = zapierBody(req);
+    if (client_id !== process.env.ZAPIER_CLIENT_ID || redirect_uri !== process.env.ZAPIER_REDIRECT_URI) {
+        return res.status(400).json({ success: false, message: 'Invalid Zapier client or redirect URI.' });
+    }
+    if (!await zapierPlanOk(user.email)) return res.status(403).json({ success: false, message: ZAPIER_PLAN_MESSAGE });
+    const code = crypto.randomBytes(32).toString('base64url');
+    await getDb().collection('zapier_auth_codes').doc(zapierHash(code)).set({
+        uid: user.uid,
+        email: user.email,
+        redirectUri: redirect_uri,
+        used: false,
+        expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+    });
+    const url = new URL(redirect_uri);
+    url.searchParams.set('code', code);
+    if (state) url.searchParams.set('state', String(state));
+    return res.status(200).json({ code, redirect_url: url.toString() });
+}
+
+// Shared by /token and /refresh.
+async function handleZapierToken(req, res, grantType) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'POST') return res.status(405).json({ error: 'invalid_request' });
+    const body = zapierBody(req);
+    const basic = /^Basic\s+(.+)$/i.exec(req.headers.authorization || '');
+    const [basicId, basicSecret] = basic ? Buffer.from(basic[1], 'base64').toString('utf-8').split(':') : [];
+    if (!zapierSafeEqual(body.client_id || basicId || '', process.env.ZAPIER_CLIENT_ID)
+        || !zapierSafeEqual(body.client_secret || basicSecret || '', process.env.ZAPIER_CLIENT_SECRET)) {
+        return res.status(401).json({ error: 'invalid_client' });
+    }
+    if (body.grant_type !== grantType) return res.status(400).json({ error: 'unsupported_grant_type' });
+
+    if (grantType === 'refresh_token') {
+        const grant = await zapierCheckGrant(body.refresh_token, 'refresh');
+        if (!grant) return res.status(401).json({ error: 'invalid_grant' });
+        return res.status(200).json(zapierTokens(grant));
+    }
+
+    if (!body.code || body.redirect_uri !== process.env.ZAPIER_REDIRECT_URI) {
+        return res.status(400).json({ error: 'invalid_grant' });
+    }
+    const db = getDb();
+    const codeRef = db.collection('zapier_auth_codes').doc(zapierHash(body.code));
+    const grant = await db.runTransaction(async tx => {
+        const snap = await tx.get(codeRef);
+        const c = snap.exists ? snap.data() : null;
+        if (!c || c.used || c.expiresAt.toMillis() < Date.now() || c.redirectUri !== body.redirect_uri) return null;
+        const connRef = db.collection('zapier_connections').doc(c.uid);
+        const conn = await tx.get(connRef);
+        // Reuse the grant so a second Zapier connection does not break the first.
+        const gid = conn.exists ? conn.data().grantId : crypto.randomUUID();
+        tx.update(codeRef, { used: true });
+        tx.set(connRef, { grantId: gid, email: c.email, connectedAt: new Date() }, { merge: true });
+        return { uid: c.uid, email: c.email, gid };
+    });
+    if (!grant) return res.status(400).json({ error: 'invalid_grant' });
+    return res.status(200).json(zapierTokens(grant));
+}
+
+async function handleZapierMe(req, res) {
+    res.setHeader('Cache-Control', 'no-store');
+    const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+    const grant = m && await zapierCheckGrant(m[1], 'access');
+    if (!grant) return res.status(401).json({ error: 'invalid_token' });
+    if (!await zapierPlanOk(grant.email)) return res.status(403).json({ error: ZAPIER_PLAN_MESSAGE });
+    const snap = await getDb().collection('users').doc(grant.email).get();
+    const p = snap.exists ? snap.data() : {};
+    const workspace = p.companyUsername || p.employeeOf;
+    return res.status(200).json({ id: grant.uid, email: grant.email, workspace: workspace ? `@${workspace}` : grant.email });
+}
+
+async function handleZapierConnection(req, res, disconnect) {
+    if (req.method !== (disconnect ? 'POST' : 'GET')) return res.status(405).json({ success: false, message: 'Method not allowed.' });
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const ref = getDb().collection('zapier_connections').doc(user.uid);
+    if (disconnect) await ref.delete();
+    return res.status(200).json({ success: true, connected: !disconnect && (await ref.get()).exists,
+        allowed: await zapierPlanOk(user.email) });
+}
+
+// Triggers (Zapier polls these and de-duplicates by id), the agent dropdown and the send action.
+async function handleZapierData(req, res, path) {
+    res.setHeader('Cache-Control', 'no-store');
+    const isSend = path === '/api/zapier/actions/send-message';
+    if (req.method !== (isSend ? 'POST' : 'GET')) return res.status(405).json({ error: 'method_not_allowed' });
+    const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+    const grant = m && await zapierCheckGrant(m[1], 'access');
+    if (!grant) return res.status(401).json({ error: 'invalid_token' });
+    if (!await zapierPlanOk(grant.email)) return res.status(403).json({ error: ZAPIER_PLAN_MESSAGE });
+    const db = getDb();
+    const { ownerEmail: owner } = await resolveOwnerContext(db, grant.email);
+    const mine = async col => (await db.collection(col).where('owner', '==', owner).get()).docs;
+    const newest = (rows, field) => rows.sort((a, b) => String(b[field]).localeCompare(String(a[field]))).slice(0, 100);
+
+    if (path === '/api/zapier/agents') {
+        return res.status(200).json((await mine('user_bots')).filter(d => !d.data().deletedAt)
+            .map(d => ({ id: d.id, name: d.data().displayName || d.data().name || 'Assistant' })));
+    }
+    if (path === '/api/zapier/triggers/leads') {
+        let docs;
+        try {
+            docs = (await db.collection('leads').where('owner', '==', owner).orderBy('createdAt', 'desc').limit(100).get()).docs;
+        } catch (e) {
+            if (e.code !== 9) throw e; // 9 = the composite index does not exist yet
+            console.warn('[Zapier] Create the leads index:', e.message);
+            docs = await mine('leads');
+        }
+        const rows = docs.map(d => {
+            const l = d.data();
+            return { id: d.id, agent_id: l.businessId || '', agent_name: l.botName || '', name: l.customerName || '',
+                contact: l.contactInfo || '', note: l.note || '', source: l.source || '', created_at: l.createdAt || '' };
+        });
+        return res.status(200).json(newest(rows, 'created_at'));
+    }
+    if (path === '/api/zapier/triggers/tickets') {
+        const tickets = (await mine('helpdesk_conversations')).filter(d => isTicket(d.data()));
+        // Stamp each ticket once, so later messages never move it back into the "new" window.
+        const unstamped = tickets.filter(d => !d.data().ticketedAt);
+        for (let i = 0; i < unstamped.length; i += 400) {
+            const batch = db.batch();
+            unstamped.slice(i, i + 400).forEach(d => batch.set(d.ref, { ticketedAt: d.data().updatedAt || new Date().toISOString() }, { merge: true }));
+            await batch.commit();
+        }
+        const rows = tickets.map(d => {
+            const t = d.data();
+            return { id: d.id, agent_id: t.businessId || '', agent_name: t.botName || '', title: t.aiTitled ? (t.subject || t.title) : 'New conversation',
+                customer: t.requestor || '', channel: t.channel || '', status: t.status || '', last_message: t.lastMessage || '',
+                created_at: t.createdAt || '', updated_at: t.updatedAt || '', ticketed_at: t.ticketedAt || t.updatedAt || '' };
+        });
+        return res.status(200).json(newest(rows, 'ticketed_at'));
+    }
+
+    const { agent_id, message } = zapierBody(req);
+    const id = String(agent_id || '');
+    const text = String(message || '').trim();
+    if (!text || text.length > 4000) return res.status(400).json({ error: 'Enter a message of up to 4,000 characters.' });
+    const bot = id && !id.includes('/') ? (await db.collection('user_bots').doc(id).get()).data() : null;
+    if (!bot || bot.owner !== owner || bot.deletedAt) return res.status(404).json({ error: 'Agent not found.' });
+    if (await isRateLimitedDistributed(db, `zapier:${grant.uid}`, 20, 60000)) {
+        return res.status(429).json({ error: 'Too many messages. Try again in a minute.' });
+    }
+    const r = await generateBotReply({ db, businessId: id, userMsg: text, source: 'zapier' });
+    const replyId = crypto.randomUUID();
+    await logChat(db, id, `zapier-${grant.uid}`, text, r.answer, true, false, { source: 'zapier' });
+    return res.status(200).json({ id: replyId, agent_id: id, message: text, reply: r.answer });
+}
+
+async function handleZapier(req, res, path) {
+    if (!zapierConfigured()) return res.status(503).json({ success: false, message: 'Zapier is not configured.' });
+    try {
+        switch (path) {
+            case '/api/zapier/oauth/authorize': return await handleZapierAuthorize(req, res);
+            case '/api/zapier/oauth/token':     return await handleZapierToken(req, res, 'authorization_code');
+            case '/api/zapier/oauth/refresh':   return await handleZapierToken(req, res, 'refresh_token');
+            case '/api/zapier/me':              return await handleZapierMe(req, res);
+            case '/api/zapier/status':          return await handleZapierConnection(req, res, false);
+            case '/api/zapier/disconnect':      return await handleZapierConnection(req, res, true);
+            case '/api/zapier/agents':
+            case '/api/zapier/triggers/leads':
+            case '/api/zapier/triggers/tickets':
+            case '/api/zapier/actions/send-message': return await handleZapierData(req, res, path);
+            default: return res.status(404).json({ success: false, message: `Unknown route: ${path}` });
+        }
+    } catch (e) {
+        console.error('[Zapier]', path, e.message);
+        return res.status(500).json({ success: false, message: 'Zapier request failed.' });
+    }
+}
+
 const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
 
 export default async function handler(req, res) {
@@ -3241,6 +3488,9 @@ export default async function handler(req, res) {
     if (path === '/api/human/send-message')    return handleHumanSendMessage(req, res);
     if (path === '/api/human/poll')            return handleHumanPoll(req, res);
     if (path === '/api/human/close')           return handleHumanClose(req, res);
+
+    // ── Zapier routes ──
+    if (path.startsWith('/api/zapier/'))      return handleZapier(req, res, path);
 
     // ── Slack routes ──
     if (path === '/api/slack/status')          return handleSlackStatus(req, res);
@@ -7294,6 +7544,8 @@ async function handleAccountDeleteCascade(req, res) {
             deleteQueryBatch(db, db.collection('appointments').where('owner', '==', email)),
             deleteQueryBatch(db, db.collection('reports').where('owner', '==', email)),
             deleteQueryBatch(db, db.collection('leads').where('owner', '==', email)),
+            deleteQueryBatch(db, db.collection('zapier_connections').where('email', '==', email)),
+            deleteQueryBatch(db, db.collection('zapier_auth_codes').where('email', '==', email)),
             deleteQueryBatch(db, db.collection('email_drafts').where('ownerEmail', '==', email)),
             deleteQueryBatch(db, db.collection('email_queue').where('ownerEmail', '==', email)),
             deleteQueryBatch(db, db.collection('telegram_sessions').where('ownerEmail', '==', email)),
