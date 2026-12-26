@@ -1,7 +1,8 @@
 import admin from 'firebase-admin';
 import crypto from 'crypto';
 import dns from 'dns';
-import { createHelpdesk, procedureInstructions, publicAgentProfile, limitImages } from '../lib/helpdesk.js';
+import { createHelpdesk, publicAgentProfile, limitImages } from '../lib/helpdesk.js';
+import { procedureInstructions, usesBuiltinActions, linkedActionIds, takeProcedureMarkers } from '../lib/procedures.js';
 import { createMcp } from '../lib/mcp.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
@@ -9738,7 +9739,7 @@ async function describeImage(image) {
 async function generateBotReply(options) {
     const box = {};
     const result = await generateBotReplyRouted(options, box);
-    if (box.session?.r) await finishTicket(options, box.session, result).catch(e => console.warn('[TicketTitle]', e.message));
+    if (box.session?.r && box.session.state.isTicket) await finishTicket(options, box.session, result).catch(e => console.warn('[TicketTitle]', e.message));
     return result;
 }
 
@@ -9788,8 +9789,18 @@ async function generateBotReplyRouted(options, box) {
         result = await generateBotReplyCore({...options,history,deferHandoff:true});
     }
     catch (err) { console.error('[Helpdesk/Reply]', err.message); result = {answer:"I couldn't complete that request. I'll flag it for our team.",meta:{_helpdeskEscalate:true}}; }
+    if (result.meta?._ticket) {
+        const { summary, contact } = result.meta._ticket;
+        delete result.meta._ticket;
+        session.state.handoffReason = [summary || session.state.lastMessage, contact && `Contact: ${contact}`].filter(Boolean).join(' | ');
+        await session.r.set({ handoffReason: session.state.handoffReason }, { merge: true });
+        const ticketOutcome = await helpdesk.finish(session, result, true, { pause: false });
+        if (ticketOutcome.silent) return { answer: '', meta: { _helpdeskSilent: true } }; // a team member took over meanwhile
+        await notifyHelpdeskHandoff(db, session, true);
+        return result;
+    }
     const requested = !!result.meta?._humanRequested;
-    const fallback = !requested && (!!result.meta?._helpdeskEscalate || (!result.meta?._pinned && (detectFallback(result.answer || '') || !!result.meta?._creditsExhausted || /wasn't able to complete that action|having trouble responding right now/i.test(result.answer || ''))));
+    const fallback = !requested && (!!result.meta?._helpdeskEscalate || (!result.meta?._pinned && (detectFallback((result.answer || '').replace(/can only help with questions about this business/gi, '')) || !!result.meta?._creditsExhausted || /wasn't able to complete that action|having trouble responding right now/i.test(result.answer || ''))));
     if ((requested || fallback) && !session.state.customerName && !options.helpdeskRoute?.requestor) {
         const answer = 'I’ll connect you with our team. What name should I put on your support ticket? You can also say skip.';
         await session.r.set({explicitHandoff:!!result.meta?._explicitHandoff,handoffReason:session.state.lastMessage},{merge:true});
@@ -9995,7 +10006,9 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         sysPrompt += `\n\nTHIS IS A REPLY TO A ZENDESK SUPPORT TICKET. Write a clear, polite, professional reply to the customer as a support agent would. Use plain text only: no Markdown, no headings, no tables, no code fences. Keep paragraphs short, start with a brief greeting and end with a brief sign-off. Do NOT mention chat, widgets, or "typing". If you cannot answer from the provided knowledge, say honestly that a member of the team will follow up instead of guessing.`;
     }
 
-    const wantsHuman = humanHandoffEnabled && source !== 'zendesk' && /speak to human support|connect (me )?(to )?(a )?human|talk to (a )?(human|person|someone|agent|representative)|(human|real) (agent|person)|customer service rep|talk to (someone|somebody) real/i.test(userMsg);
+    // When a procedure uses live chat or tickets, it decides what "talk to a human" does (e.g. business hours).
+    const procedureBuiltins = usesBuiltinActions(procedures);
+    const wantsHuman = !procedureBuiltins && humanHandoffEnabled && source !== 'zendesk' && /speak to human support|connect (me )?(to )?(a )?human|talk to (a )?(human|person|someone|agent|representative)|(human|real) (agent|person)|customer service rep|talk to (someone|somebody) real/i.test(userMsg);
     if (wantsHuman && deferHandoff) return {answer:'',meta:{_humanRequested:true,_explicitHandoff:true}};
     if (wantsHuman) {
         try {
@@ -10311,8 +10324,38 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
             .map(p=>({question:String(p.q).slice(0,1000),answer:String(p.a).slice(0,4000)}));
         if (approved.length) sysPrompt += '\n\n[PINNED ANSWERS]\nPrefer these approved answers for matching questions.\n' + JSON.stringify(approved.slice(0, 20).map(p=>({question:p.question.slice(0,500),answer:p.answer.slice(0,1000)})));
     }
-    sysPrompt += procedureInstructions(procedures, agentActionsList, actionFunctionName);
-    const linkedIds = new Set(procedures.filter(p=>p && p.enabled !== false && p.webhookActionId).map(p=>p.webhookActionId));
+    sysPrompt += procedureInstructions({ procedures, actions: agentActionsList, actionFunctionName, handoffEnabled: humanHandoffEnabled, source, timezone, agentName: botName });
+    const linkedIds = linkedActionIds(procedures);
+
+    // Carry out [[live_chat]] / [[create_ticket]] markers from the model's reply.
+    const runProcedureActions = async (text) => {
+        if (!procedureBuiltins) return { answer: text, meta: {}, log: {} };
+        const found = takeProcedureMarkers(text);
+        const liveChat = found.liveChat && humanHandoffEnabled;
+        const { ticket } = found;
+        const answer = found.text
+            || (liveChat ? "I'm connecting you with our team now." : ticket ? "I've passed this to our team so they can follow up." : text ? "Sorry, I couldn't do that here." : '');
+        // Zendesk conversations are already tickets.
+        if ((!liveChat && !ticket) || source === 'zendesk') return { answer, meta: {}, log: {} };
+        const log = { humanRequested: true };
+        if (deferHandoff) { // the Helpdesk wrapper owns this conversation's ticket
+            return { answer, log, meta: liveChat ? { _humanRequested: true, _explicitHandoff: true } : { _ticket: ticket } };
+        }
+        const lastMessage = ticket ? [ticket.summary || userMsg, ticket.contact && `Contact: ${ticket.contact}`].filter(Boolean).join(' | ') : userMsg;
+        try {
+            const { requestId } = await ensureHumanRequest(db, { businessId, botName, ownerEmail, conversationId: convId, lastMessage });
+            await notifyOwnerAndEmployees(db, ownerEmail, buildHumanRequestNotification(botName, lastMessage))
+                .catch(e => console.error('[Procedure/FCM]', e.message));
+            await Promise.race([
+                escalateToZendesk(db, { ownerEmail, businessId, botName, conversationId: convId, source, lastMessage }),
+                new Promise(r => setTimeout(r, 7000)),
+            ]).catch(e => console.error('[Procedure/Zendesk]', e.message));
+            return { answer, log, meta: liveChat ? { _humanRequested: true, _requestId: requestId } : {} };
+        } catch (e) {
+            console.error('[Procedure/Handoff]', e.message);
+            return { answer: "I couldn't reach our team just now. Please try again in a moment.", meta: {}, log: {} };
+        }
+    };
     const linkedActions = agentActionsList.filter(a=>linkedIds.has(a.id));
     const procedureLoop = !toolsConfig.agentLoop && linkedActions.length > 0;
     const agentActionToolDefs = buildAgentActionToolDefs(procedureLoop ? linkedActions : agentActionsList);
@@ -10339,13 +10382,14 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
                     { role: 'user', content: llmUserMsg },
                 ],
             }) || emptyReplyFallback(userMsg);
-            finalAnswer = finishSlots(finalAnswer);
+            const procedureResult = await runProcedureActions(finalAnswer);
+            finalAnswer = finishSlots(procedureResult.answer);
             const uniqueSources = [...new Set(loop.sources)].slice(0, 4);
             if (uniqueSources.length) finalAnswer += '\n\nSources:\n' + uniqueSources.map(u => `- ${u}`).join('\n');
-            await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source });
+            await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source, ...procedureResult.log });
             return {
                 answer: finalAnswer,
-                meta: { ...meta, _agent: routedAgent?.name || null, _toolsUsed: loop.used, _steps: loop.steps },
+                meta: { ...meta, ...procedureResult.meta, _agent: routedAgent?.name || null, _toolsUsed: loop.used, _steps: loop.steps },
             };
         } catch (e) {
             console.error('[AgentLoop]', e.message);
@@ -10530,16 +10574,18 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
                 };
             }
 
-            const finalAnswer = finishSlots(followUpChoice?.content?.trim() ||
+            const procedureResult = await runProcedureActions(followUpChoice?.content?.trim() ||
                 (executed.every(e => e.result?.success)
                     ? "Done — that action completed successfully."
                     : "I wasn't able to complete that action. Please try again or contact support."));
+            const finalAnswer = finishSlots(procedureResult.answer);
 
-            await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source });
+            await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source, ...procedureResult.log });
             return {
                 answer: finalAnswer,
                 meta: {
                     ...meta,
+                    ...procedureResult.meta,
                     _agent: routedAgent?.name || null,
                     _actionsExecuted: executed.map(e => e.functionName),
                 },
@@ -10553,9 +10599,10 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         modelKey,
         baseMessages,
     }) || emptyReplyFallback(userMsg);
-    answer = finishSlots(answer);
-    await logChat(db, businessId, convId, userMsg, answer, true, false, { source });
-    return { answer, meta: { ...meta, _agent: routedAgent?.name || null } };
+    const procedureResult = await runProcedureActions(answer);
+    answer = finishSlots(procedureResult.answer);
+    await logChat(db, businessId, convId, userMsg, answer, true, false, { source, ...procedureResult.log });
+    return { answer, meta: { ...meta, ...procedureResult.meta, _agent: routedAgent?.name || null } };
 }
 
 // ════════════════════════════════════════════════════════════════════════════
