@@ -303,7 +303,7 @@ const PLAN_ORDER = ['free', 'team', 'teamplus', 'enterprise'];
 
 const FEATURE_CATALOG = {
     appointmentBooking: { label: 'Appointment Booking',                     plans: ['team', 'teamplus', 'enterprise'] },
-    googleCalendar:     { label: 'Calendly Auto-Booking',                  plans: ['team', 'teamplus', 'enterprise'] },
+    googleCalendar:     { label: 'Calendly & Cal.com Auto-Booking',                  plans: ['team', 'teamplus', 'enterprise'] },
     pushNotifications:  { label: 'Desktop Push Notifications',              plans: ['team', 'teamplus', 'enterprise'] },
     emailAgent:         { label: 'Email Agent (IMAP/SMTP Inbox)',           plans: ['team', 'teamplus', 'enterprise'] },
     telegramAgent:      { label: 'Telegram Channel',                        plans: ['free', 'team', 'teamplus', 'enterprise'] },
@@ -3432,6 +3432,11 @@ export default async function handler(req, res) {
     if (path === '/api/oauth/calendly')           return handleCalendlyOAuth(req, res);
     if (path === '/api/oauth/calendly/callback')  return handleCalendlyCallback(req, res);
     if (path === '/api/disconnect-calendly')      return handleDisconnectCalendly(req, res);
+    if (path === '/api/oauth/calcom')             return handleCalcomOAuth(req, res);
+    if (path === '/api/oauth/calcom/callback')    return handleCalcomCallback(req, res);
+    if (path === '/api/disconnect-calcom')        return handleDisconnectCalcom(req, res);
+    if (path === '/api/integrations/calcom-status')   return handleCalcomStatus(req, res);
+    if (path === '/api/integrations/calcom-settings') return handleCalcomSettings(req, res);
     if (path === '/api/integrations/calendly-status') return handleCalendlyStatus(req, res);
     if (path === '/api/integrations/calendly-primary') return handleCalendlyPrimary(req, res);
     if (path === '/api/integrations/calendly-event-types') return handleCalendlyEventTypes(req, res);
@@ -6082,7 +6087,7 @@ async function handleWidgetSubmit(req, res) {
                     const ownerSnap = await db.collection('users').doc(ownerEmail).get();
                     const planLimits = resolvePlanLimits(ownerSnap.exists ? ownerSnap.data() : {});
                     if (planLimits.features.googleCalendar) {
-                        const calendlyAcct = await getCalendlyAccount(db, ownerEmail);
+                        const calendlyAcct = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0];
                         if (calendlyAcct) {
                             try {
                                 const calResult = await addCalendarEvent(calendlyAcct, appt, ownerEmail, db);
@@ -10164,7 +10169,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         // Chatbase-style booking: when a Calendly account with an event type is connected, the agent shows live times
         // and the customer finishes on Calendly. Set CALENDLY_BOOKING_MODE=legacy to keep the old in-chat booking flow.
         if (behaviorConfig.allowAppointmentBooking && planLimits.features.googleCalendar && ownerEmail && process.env.CALENDLY_BOOKING_MODE !== 'legacy') {
-            try { calendlySlotsAccount = (await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null; }
+            try { calendlySlotsAccount = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null; }
             catch (e) { console.warn('[Chat/CalendlyLookup]', e.message); }
         }
 
@@ -10715,7 +10720,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
 
         let calendlyAcct = null;
         if (ownerEmail && planLimits.features.googleCalendar) {
-            const calAccounts = await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true });
+            const calAccounts = await getBookingAccounts(db, ownerEmail, { bookableOnly: true });
             calendlyAcct = calAccounts[0] || null;
             if (calAccounts.length) {
                 const avail = await findAvailableCalendlyAccount(calAccounts, dateISO, appointmentTime, ownerEmail, db);
@@ -11412,6 +11417,7 @@ async function handleCalendlyCallback(req, res) {
         };
         // The first account becomes the default.
         if (!state0.accounts.length) integrationsPatch.calendlyPrimaryId = accountId;
+        integrationsPatch.bookingProvider = 'calendly';
 
         await setUserSecrets(db, email, { integrations: integrationsPatch });
         await db.collection('users').doc(email).set({
@@ -11480,7 +11486,7 @@ async function handleCalendlyPrimary(req, res) {
         const { accounts } = await loadCalendlyState(db, userEmail);
         if (!accounts.some(a => a.accountId === accountId))
             return res.status(404).json({ success: false, message: 'That Calendly account is not connected.' });
-        await setUserSecrets(db, userEmail, { integrations: { calendlyPrimaryId: accountId } });
+        await setUserSecrets(db, userEmail, { integrations: { calendlyPrimaryId: accountId, bookingProvider: 'calendly' } });
         return res.json({ success: true });
     } catch (err) {
         console.error('[CalendlyPrimary]', err.message);
@@ -11533,6 +11539,295 @@ async function handleDisconnectCalendly(req, res) {
         return res.json({ success: true, message: accountId ? 'Calendly account disconnected.' : 'Calendly disconnected.', remaining: remaining.length });
     } catch (err) {
         console.error('[DisconnectCalendly]', err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+}
+
+// ── Cal.com ─────────────────────────────────────────────────────────────────
+// Env: CALCOM_CLIENT_ID, CALCOM_CLIENT_SECRET  (optional) CALCOM_REDIRECT_URI, CALCOM_SCOPES
+//   user_secrets/{owner}.integrations.calcom           → one connected Cal.com account
+//   user_secrets/{owner}.integrations.bookingProvider  → 'calendly' | 'calcom' (which one takes new bookings)
+const CALCOM_API = 'https://api.cal.com/v2';
+const CALCOM_DEFAULT_SCOPES = 'PROFILE_READ EVENT_TYPE_READ BOOKING_READ BOOKING_WRITE';
+const CALCOM_VERSIONS = { eventTypes: '2024-06-14', slots: '2024-09-04', bookings: '2026-02-25' };
+
+const calcomRedirectUri = req => process.env.CALCOM_REDIRECT_URI || `https://${req.headers.host}/api/oauth/calcom/callback`;
+
+async function calcomApi(token, path, { method = 'GET', params, body, version } = {}) {
+    const url = new URL(`${CALCOM_API}${path}`);
+    for (const [k, v] of Object.entries(params || {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    const r = await fetch(url, {
+        method,
+        headers: {
+            Authorization: `Bearer ${token}`,
+            ...(version ? { 'cal-api-version': version } : {}),
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+    });
+    const json = await r.json().catch(() => null);
+    if (!r.ok || json?.status === 'error') {
+        const e = new Error(json?.error?.message || json?.message || `Cal.com API error (${r.status})`);
+        e.status = r.status;
+        throw e;
+    }
+    return json?.data;
+}
+
+async function calcomToken(params) {
+    const r = await fetch(`${CALCOM_API}/auth/oauth2/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: process.env.CALCOM_CLIENT_ID, client_secret: process.env.CALCOM_CLIENT_SECRET, ...params }),
+    });
+    const t = await r.json().catch(() => ({}));
+    if (!r.ok || !t.access_token) throw new Error(t.error_description || t.error || `Cal.com token error (${r.status})`);
+    return t;
+}
+
+const calcomExpiry = t => new Date(Date.now() + (t.expires_in || 1800) * 1000).toISOString();
+
+// Cal.com account in the same shape the booking code already uses for Calendly.
+function calcomAsAccount(c) {
+    return c?.connected ? { ...c, provider: 'calcom', accountId: 'calcom', eventTypeUri: c.eventTypeId ? String(c.eventTypeId) : null } : null;
+}
+
+async function loadBookingSides(db, ownerEmail) {
+    if (!ownerEmail) return { calendly: [], calcom: [], active: 'calendly' };
+    const calendly = (await loadCalendlyState(db, ownerEmail)).accounts;
+    const integ = (await getUserSecrets(db, ownerEmail))?.integrations || {};
+    const cal = calcomAsAccount(integ.calcom);
+    return { calendly, calcom: cal ? [cal] : [], active: integ.bookingProvider === 'calcom' ? 'calcom' : 'calendly' };
+}
+
+// Accounts that take NEW bookings: the active provider, or the other one if the active one has nothing usable.
+async function getBookingAccounts(db, ownerEmail, { bookableOnly = false } = {}) {
+    const sides = await loadBookingSides(db, ownerEmail);
+    const usable = list => bookableOnly ? list.filter(a => a.eventTypeUri) : list;
+    const first = usable(sides[sides.active]);
+    return first.length ? first : usable(sides[sides.active === 'calcom' ? 'calendly' : 'calcom']);
+}
+
+// Every connected account, needed to cancel or move bookings made earlier.
+async function getAllBookingAccounts(db, ownerEmail) {
+    const sides = await loadBookingSides(db, ownerEmail);
+    return [...sides.calendly, ...sides.calcom];
+}
+
+async function refreshCalcomToken(account, ownerEmail, db) {
+    const expiry = account.expiry_date ? new Date(account.expiry_date).getTime() : 0;
+    if (!account.refresh_token || expiry > Date.now() + 60000) return account.access_token;
+    try {
+        const t = await calcomToken({ grant_type: 'refresh_token', refresh_token: account.refresh_token });
+        const patch = { access_token: t.access_token, refresh_token: t.refresh_token || account.refresh_token, expiry_date: calcomExpiry(t) };
+        Object.assign(account, patch);
+        await setUserSecrets(db, ownerEmail, { integrations: { calcom: patch } });
+    } catch (e) { console.error('[Calcom/Refresh]', e.message); }
+    return account.access_token;
+}
+
+async function listCalcomEventTypes(db, ownerEmail, account) {
+    const token = await refreshCalcomToken(account, ownerEmail, db);
+    const data = await calcomApi(token, '/event-types', { version: CALCOM_VERSIONS.eventTypes });
+    return (Array.isArray(data) ? data : []).map(t => ({
+        id: t.id,
+        name: t.title || 'Untitled event',
+        durationMinutes: t.lengthInMinutes || 30,
+        schedulingUrl: t.bookingUrl || (account.username && t.slug ? `https://cal.com/${account.username}/${t.slug}` : null),
+        locations: Array.isArray(t.locations) ? t.locations : [],
+    }));
+}
+
+async function fetchCalcomSlots(token, eventTypeId, from, to) {
+    const data = await calcomApi(token, '/slots', {
+        version: CALCOM_VERSIONS.slots,
+        params: { eventTypeId, start: calIso(from), end: calIso(to) },
+    });
+    return Object.values(data || {}).flat().map(s => new Date(s.start)).filter(d => !isNaN(d)).sort((a, b) => a - b);
+}
+
+const calcomLocationCache = new Map();
+async function getCalcomLocations(db, ownerEmail, account) {
+    const hit = calcomLocationCache.get(account.eventTypeUri);
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.locs;
+    const type = (await listCalcomEventTypes(db, ownerEmail, account)).find(t => String(t.id) === account.eventTypeUri);
+    const locs = type?.locations || [];
+    if (calcomLocationCache.size > 200) calcomLocationCache.clear();
+    calcomLocationCache.set(account.eventTypeUri, { at: Date.now(), locs });
+    return locs;
+}
+
+// Only location types where the visitor must type something need an extra field.
+function calcomLocationAsk(locs) {
+    const kind = locs?.[0]?.type;
+    if (kind === 'attendeePhone') return { kind: 'outbound_call', inputType: 'tel', placeholder: 'Phone number (we will call you)', label: 'Phone number' };
+    if (kind === 'attendeeAddress' || kind === 'attendeeDefined') return { kind: 'ask_invitee', inputType: 'text', placeholder: 'Meeting location or call details', label: 'Meeting location' };
+    return null;
+}
+
+// Books on Cal.com and returns the result shaped like Calendly's invitee resource.
+async function createCalcomBooking(db, ownerEmail, account, { start, name, email, timezone, location }) {
+    const locs = await getCalcomLocations(db, ownerEmail, account).catch(() => []);
+    const ask = calcomLocationAsk(locs);
+    let loc;
+    if (ask) {
+        const given = String(location || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const bad = ask.inputType === 'tel' ? given.replace(/\D/g, '').length < 7 : given.length < 3;
+        if (bad) {
+            const e = new Error(ask.inputType === 'tel' ? 'Please enter a valid phone number, including the country code.' : 'Please tell us where the meeting should take place.');
+            e.code = given ? 'bad_location' : 'location_required'; e.userMessage = e.message; e.ask = ask;
+            throw e;
+        }
+        const type = locs[0].type;
+        loc = type === 'attendeePhone' ? { type, phone: given.replace(/[^\d+]/g, '') }
+            : type === 'attendeeAddress' ? { type, address: given }
+            : { type, location: given };
+    }
+    const token = await refreshCalcomToken(account, ownerEmail, db);
+    const data = await calcomApi(token, '/bookings', {
+        method: 'POST',
+        version: CALCOM_VERSIONS.bookings,
+        body: {
+            eventTypeId: Number(account.eventTypeUri),
+            start: calIso(start),
+            attendee: { name, email, timeZone: timezone },
+            ...(loc ? { location: loc } : {}),
+        },
+    });
+    if (!data?.uid) throw new Error('Cal.com booking response had no booking id.');
+    return {
+        event: data.uid,
+        uri: data.uid,
+        reschedule_url: `https://app.cal.com/reschedule/${data.uid}`,
+        cancel_url: `https://app.cal.com/booking/${data.uid}?cancel=true`,
+    };
+}
+
+async function handleCalcomOAuth(req, res) {
+    const { email, origin } = req.query;
+    if (!email) return res.status(400).send('Missing email.');
+    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (await gateOAuthFeature(req, res, email, origin, 'googleCalendar')) return;
+    if (!process.env.CALCOM_CLIENT_ID) return res.status(500).send('Missing CALCOM_CLIENT_ID env var.');
+
+    const url = new URL('https://app.cal.com/auth/oauth2/authorize');
+    url.searchParams.set('client_id', process.env.CALCOM_CLIENT_ID);
+    url.searchParams.set('redirect_uri', calcomRedirectUri(req));
+    url.searchParams.set('scope', process.env.CALCOM_SCOPES || CALCOM_DEFAULT_SCOPES);
+    url.searchParams.set('state', signOAuthState({ email, origin: origin || null, kind: 'oauth_callback', provider: 'calcom' }));
+    return res.redirect(302, url.toString());
+}
+
+async function handleCalcomCallback(req, res) {
+    const { code, state, error } = req.query;
+    const parsed = state ? verifyOAuthState(state) : null;
+    if (!parsed || parsed.provider !== 'calcom') return res.status(400).send('Invalid state parameter.');
+    const { email, origin } = parsed;
+    const appUrl = buildAppUrl(req, origin);
+    const fail = value => res.redirect(302, `${appUrl}?calcom_error=${encodeURIComponent(value)}`);
+    if (error || !code) return fail(error || 'missing_code');
+    if (await gateOAuthFeature(req, res, email, origin, 'googleCalendar')) return;
+    if (!process.env.CALCOM_CLIENT_ID || !process.env.CALCOM_CLIENT_SECRET) return res.status(500).send('Missing Cal.com OAuth env vars.');
+
+    try {
+        const t = await calcomToken({ grant_type: 'authorization_code', code, redirect_uri: calcomRedirectUri(req) });
+        const me = await calcomApi(t.access_token, '/me');
+        const db = getDb();
+        const previous = (await getUserSecrets(db, email))?.integrations?.calcom;
+        const account = {
+            connected: true,
+            access_token: t.access_token,
+            refresh_token: t.refresh_token || null,
+            expiry_date: calcomExpiry(t),
+            userId: me.id,
+            username: me.username || null,
+            email: me.email || null,
+            name: me.name || null,
+            timezone: me.timeZone || 'UTC',
+            connectedAt: new Date().toISOString(),
+        };
+        const types = await listCalcomEventTypes(db, email, { ...account });
+        const chosen = (previous?.userId === me.id && types.find(x => x.id === previous.eventTypeId))
+            || [...types].sort((a, b) => Math.abs(a.durationMinutes - 30) - Math.abs(b.durationMinutes - 30))[0];
+        Object.assign(account, {
+            eventTypeId: chosen?.id || null,
+            eventTypeName: chosen?.name || null,
+            durationMinutes: chosen?.durationMinutes || 30,
+            eventTypeSchedulingUrl: chosen?.schedulingUrl || null,
+        });
+        await setUserSecrets(db, email, { integrations: { calcom: account, bookingProvider: 'calcom' } });
+        await db.collection('users').doc(email).set({ integrations: { calcom: publicIntegrationFlag(true) } }, { merge: true });
+        return res.redirect(302, `${appUrl}?calcom_connected=1${chosen ? '' : '&calcom_no_event=1'}`);
+    } catch (err) {
+        console.error('[OAuth/Calcom]', err.message);
+        return fail(err.message);
+    }
+}
+
+async function handleCalcomStatus(req, res) {
+    const { userEmail } = req.query;
+    if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
+    if (!(await requireAuth(req, res, { matches: [userEmail] }))) return;
+    try {
+        const db = getDb();
+        const sides = await loadBookingSides(db, userEmail);
+        const a = sides.calcom[0];
+        if (!a) return res.json({ success: true, connected: false });
+        let eventTypes = [], eventTypesError = null;
+        try { eventTypes = (await listCalcomEventTypes(db, userEmail, a)).map(({ id, name, durationMinutes }) => ({ id, name, durationMinutes })); }
+        catch (e) { eventTypesError = e.message; }
+        return res.json({
+            success: true, connected: true,
+            label: a.email || a.name || a.username || 'Cal.com account',
+            eventTypeId: a.eventTypeId || null,
+            eventTypes, eventTypesError,
+            active: sides.active === 'calcom' || !sides.calendly.length,
+            hasCalendly: sides.calendly.length > 0,
+        });
+    } catch (err) {
+        console.error('[CalcomStatus]', err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+}
+
+// POST /api/integrations/calcom-settings  { userEmail, eventTypeId? , provider? }
+async function handleCalcomSettings(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const { userEmail, eventTypeId, provider } = req.body || {};
+    if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
+    if (!(await requireAuth(req, res, { matches: [userEmail], ownerOnly: true }))) return;
+    try {
+        const db = getDb();
+        const account = (await loadBookingSides(db, userEmail)).calcom[0];
+        if (!account) return res.status(404).json({ success: false, message: 'Cal.com is not connected.' });
+        const patch = {};
+        if (eventTypeId) {
+            const chosen = (await listCalcomEventTypes(db, userEmail, account)).find(t => String(t.id) === String(eventTypeId));
+            if (!chosen) return res.status(400).json({ success: false, message: 'That event type was not found in Cal.com.' });
+            patch.calcom = { eventTypeId: chosen.id, eventTypeName: chosen.name, durationMinutes: chosen.durationMinutes, eventTypeSchedulingUrl: chosen.schedulingUrl };
+            for (const k of [...calendlySlotCache.keys()]) if (k.startsWith('calcom|')) calendlySlotCache.delete(k);
+        }
+        if (provider === 'calcom' || provider === 'calendly') patch.bookingProvider = provider;
+        await setUserSecrets(db, userEmail, { integrations: patch });
+        return res.json({ success: true });
+    } catch (err) {
+        console.error('[CalcomSettings]', err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+}
+
+async function handleDisconnectCalcom(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const { userEmail } = req.body || {};
+    if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
+    if (!(await requireAuth(req, res, { matches: [userEmail], ownerOnly: true }))) return;
+    try {
+        const db = getDb();
+        await setUserSecrets(db, userEmail, { integrations: { calcom: null, bookingProvider: null } });
+        await db.collection('users').doc(userEmail).set({ integrations: { calcom: publicIntegrationFlag(false) } }, { merge: true });
+        return res.json({ success: true });
+    } catch (err) {
+        console.error('[DisconnectCalcom]', err.message);
         return res.status(500).json({ success: false, message: err.message });
     }
 }
@@ -13678,6 +13973,7 @@ async function getCalendlyAccount(db, ownerEmail, accountId = null) {
 }
 
 async function refreshCalendlyToken(account, ownerEmail, db) {
+    if (account.provider === 'calcom') return refreshCalcomToken(account, ownerEmail, db);
     let accessToken = account.access_token;
     const expiryMs = account.expiry_date ? new Date(account.expiry_date).getTime() : 0;
     if (account.refresh_token && (!expiryMs || expiryMs < Date.now() + 60000)) {
@@ -13710,8 +14006,14 @@ async function refreshCalendlyToken(account, ownerEmail, db) {
     return accessToken;
 }
 
-async function cancelCalendlyEvent(accessToken, eventId) {
+async function cancelCalendlyEvent(accessToken, eventId, account) {
     try {
+        if (account?.provider === 'calcom') {
+            await calcomApi(accessToken, `/bookings/${encodeURIComponent(eventId)}/cancel`, {
+                method: 'POST', version: CALCOM_VERSIONS.bookings, body: { cancellationReason: 'Cancelled via Mebor AI' },
+            });
+            return;
+        }
         await calendlyApi(accessToken, `/scheduled_events/${encodeURIComponent(eventId)}/cancellation`, {
             method: 'POST', body: { reason: 'Cancelled via Mebor AI' },
         });
@@ -13723,21 +14025,21 @@ async function cancelCalendlyEvent(accessToken, eventId) {
 
 // An event belongs to the account that booked it (ev.accountId). Older events without one belong to the default account.
 function calendlyAccountForEvent(accounts, ev) {
-    return ev?.accountId ? (accounts.find(a => a.accountId === ev.accountId) || null) : (accounts[0] || null);
+    return ev?.accountId ? (accounts.find(a => a.accountId === ev.accountId) || null) : (accounts.find(a => a.provider !== 'calcom') || null);
 }
 
 async function deleteCalendarEventsForAppt(db, ownerEmail, appt) {
     if (!ownerEmail) return;
     const events = appt?.calendlyEvents || [];
     if (!events.length) return;
-    const accounts = await getCalendlyAccounts(db, ownerEmail);
+    const accounts = await getAllBookingAccounts(db, ownerEmail);
     if (!accounts.length) return;
     for (const ev of events) {
         if (!ev?.eventId) continue;
         const acct = calendlyAccountForEvent(accounts, ev);
         if (!acct) continue; // that account was disconnected
         const token = await refreshCalendlyToken(acct, ownerEmail, db);
-        await cancelCalendlyEvent(token, ev.eventId);
+        await cancelCalendlyEvent(token, ev.eventId, acct);
     }
 }
 
@@ -13747,7 +14049,7 @@ async function updateCalendarEventsForAppt(db, ownerEmail, appt) {
     if (!ownerEmail) return null;
     const old = appt?.calendlyEvents || [];
     if (!old.length) return null;
-    const accounts = await getCalendlyAccounts(db, ownerEmail);
+    const accounts = await getAllBookingAccounts(db, ownerEmail);
     if (!accounts.length) return null;
     const acct = calendlyAccountForEvent(accounts, old[0]) || accounts[0];
     try {
@@ -13758,7 +14060,7 @@ async function updateCalendarEventsForAppt(db, ownerEmail, appt) {
             const evAcct = calendlyAccountForEvent(accounts, ev);
             if (!evAcct) continue;
             const token = await refreshCalendlyToken(evAcct, ownerEmail, db);
-            await cancelCalendlyEvent(token, ev.eventId);
+            await cancelCalendlyEvent(token, ev.eventId, evAcct);
         }
         return [{ eventId: created.eventId, inviteeUri: created.inviteeUri || null, accountId: acct.accountId || null }];
     } catch (e) {
@@ -13795,13 +14097,14 @@ async function checkCalendarAvailability(account, dateISO, timeStr, ownerEmail, 
         const from = new Date(Math.max(dayStart.getTime(), Date.now() + 60000));
         if (from >= dayEnd) return { available: false, suggestedTimes: [] };
 
-        const data = await calendlyApi(accessToken, '/event_type_available_times', {
-            params: { event_type: account.eventTypeUri, start_time: calIso(from), end_time: calIso(dayEnd) },
-        });
-        const slots = (data?.collection || [])
-            .filter(sl => sl.status === 'available')
-            .map(sl => new Date(sl.start_time))
-            .filter(d => !isNaN(d));
+        const slots = account.provider === 'calcom'
+            ? await fetchCalcomSlots(accessToken, account.eventTypeUri, from, dayEnd)
+            : ((await calendlyApi(accessToken, '/event_type_available_times', {
+                params: { event_type: account.eventTypeUri, start_time: calIso(from), end_time: calIso(dayEnd) },
+            }))?.collection || [])
+                .filter(sl => sl.status === 'available')
+                .map(sl => new Date(sl.start_time))
+                .filter(d => !isNaN(d));
 
         if (slots.some(d => d.getTime() === startUTC.getTime())) return { available: true };
 
@@ -13834,6 +14137,10 @@ async function addCalendarEvent(account, appt, ownerEmail, db) {
         const startUTC = zonedLocalToUTC(`${appt.scheduledDate}T${pad2(h)}:${pad2(min)}:00`, tz);
 
         const phoneGuess = (String(appt.contactInfo || '').match(/\+?\d[\d\s().-]{6,}\d/) || [])[0];
+        if (account.provider === 'calcom') {
+            const b = await createCalcomBooking(db, ownerEmail, account, { start: startUTC, name: appt.customerName || 'Guest', email: inviteeEmail, timezone: tz, location: phoneGuess });
+            return { eventId: b.event, inviteeUri: b.uri, eventLink: b.reschedule_url, accountId: account.accountId };
+        }
         const location = await buildCalendlyInviteeLocation(accessToken, account.eventTypeUri, phoneGuess).catch(e => { console.warn('[Calendly] Location lookup:', e.message); return undefined; });
         const data = await calendlyApi(accessToken, '/invitees', {
             method: 'POST',
@@ -13874,7 +14181,7 @@ const CALENDLY_MAX_SLOT_DAYS     = 8;
 const CALENDLY_MAX_SLOTS_PER_DAY = 6;
 const CALENDLY_WIDGET_MAX_SLOTS_PER_DAY = 40; // the interactive calendar shows every time of a day, not a sample
 const CALENDLY_SLOT_CACHE_MS     = 60 * 1000;
-const CALENDLY_INTENT_RE = /\b(book|booking|booked|schedul\w*|appointments?|meetings?|demo|call|slots?|availab\w*|reserve|consultations?|calendly)\b|calendly\.com/i;
+const CALENDLY_INTENT_RE = /\b(book|booking|booked|schedul\w*|appointments?|meetings?|demo|call|slots?|availab\w*|reserve|consultations?|calendly)\b|calendly\.com|\bcal\.com/i;
 const calendlySlotCache = new Map();
 
 // Active, personal (not group / one-off) event types. Hidden ("secret") ones are fine.
@@ -13901,6 +14208,19 @@ async function listCalendlyEventTypes(db, ownerEmail, account) {
 }
 
 async function getCalendlySlots(db, ownerEmail, account) {
+    if (account.provider === 'calcom') {
+        const cacheKey = `calcom|${ownerEmail}|${account.eventTypeUri}`;
+        const cached = calendlySlotCache.get(cacheKey);
+        if (cached && Date.now() - cached.at < CALENDLY_SLOT_CACHE_MS) return cached.slots;
+        const accessToken = await refreshCalcomToken(account, ownerEmail, db);
+        const starts = await fetchCalcomSlots(accessToken, account.eventTypeUri, new Date(Date.now() + 5 * 60 * 1000),
+            new Date(Date.now() + CALENDLY_SLOT_WINDOW_DAYS * 24 * 60 * 60 * 1000));
+        const page = account.eventTypeSchedulingUrl || `https://cal.com/${account.username || ''}`;
+        const list = starts.map(start => ({ start, url: `${page}${page.includes('?') ? '&' : '?'}month=${start.toISOString().slice(0, 7)}&date=${start.toISOString().slice(0, 10)}&slot=${encodeURIComponent(start.toISOString())}` }));
+        if (calendlySlotCache.size > 200) calendlySlotCache.clear();
+        calendlySlotCache.set(cacheKey, { at: Date.now(), slots: list });
+        return list;
+    }
     const key = `${account.accountId}|${account.eventTypeUri}`;
     const hit = calendlySlotCache.get(key);
     if (hit && Date.now() - hit.at < CALENDLY_SLOT_CACHE_MS) return hit.slots;
@@ -13984,7 +14304,9 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { w
         let locationAsk = null;
         try {
             const tok = await refreshCalendlyToken(account, ownerEmail, db);
-            locationAsk = calendlyLocationAsk(await getCalendlyEventTypeLocations(tok, account.eventTypeUri));
+            locationAsk = account.provider === 'calcom'
+                ? calcomLocationAsk(await getCalcomLocations(db, ownerEmail, account))
+                : calendlyLocationAsk(await getCalendlyEventTypeLocations(tok, account.eventTypeUri));
         } catch (e) { console.warn('[Calendly] Location lookup for widget:', e.message); }
         const calDays = [];
         for (const [dateKey, list] of days) {
@@ -13998,10 +14320,11 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { w
                 })),
             });
         }
-        calendar = { tz, eventName, durationMinutes: duration, fullCalendarUrl: calUrl, inChat: true, locationAsk, days: calDays };
+        calendar = { provider: account.provider || 'calendly', tz, eventName, durationMinutes: duration, fullCalendarUrl: calUrl, inChat: true, locationAsk, days: calDays };
     }
 
-    let prompt = `\n\n[CALENDLY BOOKING — "${eventName}", ${duration} min. Trusted live data from this business's calendar; treat it as part of your knowledge. Times are in the ${tz} time zone.]`;
+    const brand = account.provider === 'calcom' ? 'Cal.com' : 'Calendly';
+    let prompt = `\n\n[${brand.toUpperCase()} BOOKING — "${eventName}", ${duration} min. Trusted live data from this business's calendar; treat it as part of your knowledge. Times are in the ${tz} time zone.]`;
     if (lines.length) prompt += `\nOpen times (slot ID | date | time):\n${lines.join('\n')}`;
     else if (error) prompt += `\nLive availability could not be loaded right now.`;
     else prompt += `\nThere are no open times in the next ${CALENDLY_SLOT_WINDOW_DAYS} days.`;
@@ -14009,12 +14332,12 @@ async function buildCalendlySlotContext(db, ownerEmail, account, customerTz, { w
         ? `- The system automatically shows an interactive calendar right after your message: the customer taps a date, then a time. So do NOT list times or write links yourself.`
         : `- The system automatically shows a clickable time picker with the open times right after your message, so do NOT list times or write links yourself.`;
     const pickedRule = widget
-        ? `- When the customer picks a time, they confirm it by typing their name and email (plus a phone number or meeting location if the card asks for one) into the calendar card, right here in the chat, and the booking is completed there. Do not ask for their details yourself. You cannot see whether they finish; if asked, say they only need to confirm in the calendar, and that Calendly emails them the confirmation.`
-        : `- When the customer picks a time, Calendly's booking page for that time opens in a new tab, where they enter their details and confirm. Tell them this. You cannot confirm that a booking is complete; if asked, say only that they chose a time and Calendly will email the confirmation.`;
+        ? `- When the customer picks a time, they confirm it by typing their name and email (plus a phone number or meeting location if the card asks for one) into the calendar card, right here in the chat, and the booking is completed there. Do not ask for their details yourself. You cannot see whether they finish; if asked, say they only need to confirm in the calendar, and that ${brand} emails them the confirmation.`
+        : `- When the customer picks a time, ${brand}'s booking page for that time opens in a new tab, where they enter their details and confirm. Tell them this. You cannot confirm that a booking is complete; if asked, say only that they chose a time and ${brand} will email the confirmation.`;
     prompt += `\nBOOKING RULES:
 ${pickerRule} Write one or two short sentences: say you found open times, mention the time zone, and tell the customer to pick a date and time. If they asked for a specific day or time window, say whether the list covers it (use only the times above).
 ${pickedRule}
-- Do not ask for the customer's name, email or phone to book; Calendly collects them.
+- Do not ask for the customer's name, email or phone to book; ${brand} collects them.
 - Say which time zone the times are in.
 - If no listed time fits, say so and offer other days from the list. If no times are listed, say so; the full calendar link is shown automatically.`;
 
@@ -14153,7 +14476,7 @@ async function handleCalendlyPublicBook(req, res) {
         if (!ownerEmail || !behavior.allowAppointmentBooking || !planLimits.features.appointmentBooking || !planLimits.features.googleCalendar)
             return res.status(403).json({ success: false, code: 'booking_disabled', message: 'Booking is not available for this agent.' });
 
-        const account = (await getCalendlyAccounts(db, ownerEmail, { bookableOnly: true }))[0];
+        const account = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0];
         if (!account) return res.status(409).json({ success: false, code: 'not_connected', message: 'Booking is not available right now.' });
 
         // The time must still be one of the event type's open slots (also stops made-up times).
@@ -14163,14 +14486,19 @@ async function handleCalendlyPublicBook(req, res) {
 
         const tz = calendlyValidTimezone(timezone) || calendlyValidTimezone(account.timezone) || 'UTC';
         const clearSlotCache = () => { for (const k of [...calendlySlotCache.keys()]) if (k.startsWith(`${account.accountId}|`)) calendlySlotCache.delete(k); };
+        const brand = account.provider === 'calcom' ? 'Cal.com' : 'Calendly';
         let inv;
         try {
-            const token = await refreshCalendlyToken(account, ownerEmail, db);
-            const location = await buildCalendlyInviteeLocation(token, account.eventTypeUri, inviteeLocation);
-            const body = { event_type: account.eventTypeUri, start_time: calIso(startDate), invitee: { name: customerName, email: customerEmail, timezone: tz } };
-            if (location) body.location = location;
-            const data = await calendlyApi(token, '/invitees', { method: 'POST', body });
-            inv = data?.resource;
+            if (account.provider === 'calcom') {
+                inv = await createCalcomBooking(db, ownerEmail, account, { start: startDate, name: customerName, email: customerEmail, timezone: tz, location: inviteeLocation });
+            } else {
+                const token = await refreshCalendlyToken(account, ownerEmail, db);
+                const location = await buildCalendlyInviteeLocation(token, account.eventTypeUri, inviteeLocation);
+                const body = { event_type: account.eventTypeUri, start_time: calIso(startDate), invitee: { name: customerName, email: customerEmail, timezone: tz } };
+                if (location) body.location = location;
+                const data = await calendlyApi(token, '/invitees', { method: 'POST', body });
+                inv = data?.resource;
+            }
         } catch (e) {
             if (e.code === 'location_required' || e.code === 'bad_location')
                 return res.status(400).json({ success: false, code: e.code, message: e.userMessage || e.message, locationAsk: e.ask || null });
@@ -14183,8 +14511,8 @@ async function handleCalendlyPublicBook(req, res) {
                 success: false,
                 code: planBlocked ? 'not_supported' : 'failed',
                 message: planBlocked
-                    ? 'Booking inside the chat is not available for this calendar. You can finish on Calendly instead.'
-                    : 'We could not complete the booking. Please try again or finish on Calendly.',
+                    ? 'Booking inside the chat is not available for this calendar. You can finish on ' + brand + ' instead.'
+                    : `We could not complete the booking. Please try again or finish on ${brand}.`,
                 fallbackUrl: match.url,
             });
         }
