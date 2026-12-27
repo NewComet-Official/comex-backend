@@ -10135,6 +10135,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     let pinnedQA = [], procedures = [], personality = 'default', toolsConfig = {};
     let planLimits = resolvePlanLimits({});
     let calendlySlotsAccount = null;
+    let meetingChoices = null;
     let ragMode = false, ragSummary = '', needsKnowledgeKick = false, stuffedFallback = '', ragIndexStale = false;
     let behaviorConfig = {
         allowOutOfTopic: true,
@@ -10169,7 +10170,19 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         // Chatbase-style booking: when a Calendly account with an event type is connected, the agent shows live times
         // and the customer finishes on Calendly. Set CALENDLY_BOOKING_MODE=legacy to keep the old in-chat booking flow.
         if (behaviorConfig.allowAppointmentBooking && planLimits.features.googleCalendar && ownerEmail && process.env.CALENDLY_BOOKING_MODE !== 'legacy') {
-            try { calendlySlotsAccount = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null; }
+            try {
+                const last = [...(history || [])].reverse().find(m => m.role === 'assistant')?.content || '';
+                if (behaviorConfig.bookingCalendar === 'both' && (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(last))) {
+                    const picked = await pickAgentCalendar(db, ownerEmail, behaviorConfig, { userMsg, history, modelKey });
+                    calendlySlotsAccount = picked.account;
+                    meetingChoices = picked.ask || null;
+                } else if (behaviorConfig.bookingCalendar === 'both') {
+                    // No booking talk yet: any connected calendar keeps the old in-chat booking tool switched off.
+                    calendlySlotsAccount = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null;
+                } else {
+                    calendlySlotsAccount = (await pickAgentCalendar(db, ownerEmail, behaviorConfig, { userMsg })).account;
+                }
+            }
             catch (e) { console.warn('[Chat/CalendlyLookup]', e.message); }
         }
 
@@ -10230,7 +10243,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         ? `\n- For general (non-business) questions where you are unsure, you may offer a best-effort answer clearly labelled as such. For anything specific to this business, never guess: say the information isn't available.`
         : `\n- If you do not know the answer or it is not in the provided context, honestly say you don't have that information instead of guessing, inferring or making something up.`;
 
-    const bookingEnabled = !!behaviorConfig.allowAppointmentBooking && !calendlySlotsAccount;
+    const bookingEnabled = !!behaviorConfig.allowAppointmentBooking && !calendlySlotsAccount && !meetingChoices;
     sysPrompt += (PERSONALITY_PROMPTS[personality] || '') + INJECTION_GUARD;
     if (bookingEnabled) {
         sysPrompt += BOOKING_SYSTEM_SUFFIX;
@@ -10364,6 +10377,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     let slotCtx = null;
     // Interactive calendar (date -> time) for the website widget / dashboard chat. Telegram and email keep the plain-text list.
     const useCalendarWidget = !!calendarWidget && source !== 'telegram' && source !== 'email';
+    if (meetingChoices) sysPrompt += `\n\n[BOOKING] Two meeting types are available: "${meetingChoices[0]}" and "${meetingChoices[1]}". Ask the visitor which one they want to book. Do not list times or collect contact details yet. This overrides any note that booking is unavailable.`;
     if (calendlySlotsAccount) {
         const lastAsstForSlots = [...safeHistory].reverse().find(m => m.role === 'assistant')?.content || '';
         if (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(lastAsstForSlots)) {
@@ -11612,6 +11626,38 @@ async function getBookingAccounts(db, ownerEmail, { bookableOnly = false } = {})
 async function getAllBookingAccounts(db, ownerEmail) {
     const sides = await loadBookingSides(db, ownerEmail);
     return [...sides.calendly, ...sides.calcom];
+}
+
+// Per-agent booking calendar (like Chatbase's separate Calendly / Cal.com actions).
+// behaviorConfig.bookingCalendar: '' (account default) | 'calendly' | 'calcom' | 'both' (+ calendlyWhen / calcomWhen rules)
+async function pickAgentCalendar(db, ownerEmail, config, { userMsg, history = [], modelKey }) {
+    const mode = config.bookingCalendar;
+    if (!['calendly', 'calcom', 'both'].includes(mode)) {
+        return { account: (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null };
+    }
+    const sides = await loadBookingSides(db, ownerEmail);
+    const calendly = sides.calendly.find(a => a.eventTypeUri) || null;
+    const calcom = sides.calcom.find(a => a.eventTypeUri) || null;
+    if (mode === 'calendly') return { account: calendly };
+    if (mode === 'calcom') return { account: calcom };
+    if (!calendly || !calcom) return { account: calendly || calcom };
+
+    const rules = `A = "${calendly.eventTypeName || 'Meeting A'}". Use when: ${String(config.calendlyWhen || 'not specified').slice(0, 500)}\n`
+        + `B = "${calcom.eventTypeName || 'Meeting B'}". Use when: ${String(config.calcomWhen || 'not specified').slice(0, 500)}`;
+    try {
+        const chat = [...history.slice(-6).map(m => `${m.role}: ${String(m.content || '').slice(0, 400)}`), `user: ${String(userMsg || '').slice(0, 800)}`].join('\n');
+        const { msg } = await callLLM({
+            modelKey, maxTokens: 200, temperature: 0,
+            messages: [
+                { role: 'system', content: `Pick which meeting the visitor needs.\n${rules}\nAnswer with exactly one word: A, B, or ASK if it is not clear.` },
+                { role: 'user', content: chat },
+            ],
+        });
+        const answer = String(msg?.content || '').trim().toUpperCase();
+        if (answer === 'A') return { account: calendly };
+        if (answer === 'B') return { account: calcom };
+    } catch (e) { console.warn('[Calcom/Pick]', e.message); }
+    return { account: null, ask: [calendly.eventTypeName || 'Meeting A', calcom.eventTypeName || 'Meeting B'] };
 }
 
 async function refreshCalcomToken(account, ownerEmail, db) {
@@ -14442,7 +14488,7 @@ async function handleCalendlyPublicBook(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
     if (isRateLimited(req)) return res.status(429).json({ success: false, code: 'rate_limited', message: 'Too many attempts. Please wait a minute and try again.' });
 
-    const { businessId, start, name, email, timezone, conversationId, location: inviteeLocation } = req.body || {};
+    const { businessId, start, name, email, timezone, conversationId, location: inviteeLocation, provider } = req.body || {};
     const customerName  = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     const customerEmail = String(email || '').trim().slice(0, 200);
     const startDate = new Date(start);
@@ -14476,7 +14522,12 @@ async function handleCalendlyPublicBook(req, res) {
         if (!ownerEmail || !behavior.allowAppointmentBooking || !planLimits.features.appointmentBooking || !planLimits.features.googleCalendar)
             return res.status(403).json({ success: false, code: 'booking_disabled', message: 'Booking is not available for this agent.' });
 
-        const account = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0];
+        const mode = behavior.bookingCalendar;
+        const wanted = mode === 'calendly' || mode === 'calcom' ? mode
+            : mode === 'both' && (provider === 'calendly' || provider === 'calcom') ? provider : null;
+        const account = wanted
+            ? (await loadBookingSides(db, ownerEmail))[wanted].find(a => a.eventTypeUri)
+            : (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0];
         if (!account) return res.status(409).json({ success: false, code: 'not_connected', message: 'Booking is not available right now.' });
 
         // The time must still be one of the event type's open slots (also stops made-up times).
