@@ -10135,7 +10135,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     let pinnedQA = [], procedures = [], personality = 'default', toolsConfig = {};
     let planLimits = resolvePlanLimits({});
     let calendlySlotsAccount = null;
-    let meetingChoices = null;
+    let meetingOptions = null;
     let ragMode = false, ragSummary = '', needsKnowledgeKick = false, stuffedFallback = '', ragIndexStale = false;
     let behaviorConfig = {
         allowOutOfTopic: true,
@@ -10171,17 +10171,9 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         // and the customer finishes on Calendly. Set CALENDLY_BOOKING_MODE=legacy to keep the old in-chat booking flow.
         if (behaviorConfig.allowAppointmentBooking && planLimits.features.googleCalendar && ownerEmail && process.env.CALENDLY_BOOKING_MODE !== 'legacy') {
             try {
-                const last = [...(history || [])].reverse().find(m => m.role === 'assistant')?.content || '';
-                if (behaviorConfig.bookingCalendar === 'both' && (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(last))) {
-                    const picked = await pickAgentCalendar(db, ownerEmail, behaviorConfig, { userMsg, history, modelKey });
-                    calendlySlotsAccount = picked.account;
-                    meetingChoices = picked.ask || null;
-                } else if (behaviorConfig.bookingCalendar === 'both') {
-                    // No booking talk yet: any connected calendar keeps the old in-chat booking tool switched off.
-                    calendlySlotsAccount = (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null;
-                } else {
-                    calendlySlotsAccount = (await pickAgentCalendar(db, ownerEmail, behaviorConfig, { userMsg })).account;
-                }
+                const picked = await pickAgentCalendar(db, ownerEmail, behaviorConfig);
+                calendlySlotsAccount = picked.account;
+                meetingOptions = picked.options || null;
             }
             catch (e) { console.warn('[Chat/CalendlyLookup]', e.message); }
         }
@@ -10243,7 +10235,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         ? `\n- For general (non-business) questions where you are unsure, you may offer a best-effort answer clearly labelled as such. For anything specific to this business, never guess: say the information isn't available.`
         : `\n- If you do not know the answer or it is not in the provided context, honestly say you don't have that information instead of guessing, inferring or making something up.`;
 
-    const bookingEnabled = !!behaviorConfig.allowAppointmentBooking && !calendlySlotsAccount && !meetingChoices;
+    const bookingEnabled = !!behaviorConfig.allowAppointmentBooking && !calendlySlotsAccount;
     sysPrompt += (PERSONALITY_PROMPTS[personality] || '') + INJECTION_GUARD;
     if (bookingEnabled) {
         sysPrompt += BOOKING_SYSTEM_SUFFIX;
@@ -10377,7 +10369,6 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     let slotCtx = null;
     // Interactive calendar (date -> time) for the website widget / dashboard chat. Telegram and email keep the plain-text list.
     const useCalendarWidget = !!calendarWidget && source !== 'telegram' && source !== 'email';
-    if (meetingChoices) sysPrompt += `\n\n[BOOKING] Two meeting types are available: "${meetingChoices[0]}" and "${meetingChoices[1]}". Ask the visitor which one they want to book. Do not list times or collect contact details yet. This overrides any note that booking is unavailable.`;
     if (calendlySlotsAccount) {
         const lastAsstForSlots = [...safeHistory].reverse().find(m => m.role === 'assistant')?.content || '';
         if (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(lastAsstForSlots)) {
@@ -10385,6 +10376,18 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
                 slotCtx = await buildCalendlySlotContext(db, ownerEmail, calendlySlotsAccount, timezone, { widget: useCalendarWidget });
                 sysPrompt += slotCtx.prompt;
                 if (useCalendarWidget && slotCtx.calendar) meta.calendar = slotCtx.calendar; // sent to the client with the reply
+                if (meetingOptions) {
+                    const other = await buildCalendlySlotContext(db, ownerEmail, meetingOptions[1].account, timezone, { widget: useCalendarWidget });
+                    sysPrompt += `\n\n[TWO MEETING TYPES] The details above are for "${meetingOptions[0].label}". The details below are for "${meetingOptions[1].label}".${other.prompt}\n`
+                        + (useCalendarWidget ? 'The visitor chooses Sales or Technical support with buttons on the calendar. Do not ask which one and do not guess.'
+                            : 'Ask the visitor whether it is for Sales or Technical support before offering times.');
+                    if (useCalendarWidget && slotCtx.calendar && other.calendar) {
+                        meta.calendar = { ...slotCtx.calendar, options: [
+                            { label: meetingOptions[0].label, cal: slotCtx.calendar },
+                            { label: meetingOptions[1].label, cal: other.calendar },
+                        ] };
+                    }
+                }
             } catch (e) { console.warn('[Chat/CalendlySlots]', e.message); }
         }
     }
@@ -11431,7 +11434,7 @@ async function handleCalendlyCallback(req, res) {
         };
         // The first account becomes the default.
         if (!state0.accounts.length) integrationsPatch.calendlyPrimaryId = accountId;
-        integrationsPatch.bookingProvider = 'calendly';
+        if (!(await loadBookingSides(db, email)).both) integrationsPatch.bookingProvider = 'calendly';
 
         await setUserSecrets(db, email, { integrations: integrationsPatch });
         await db.collection('users').doc(email).set({
@@ -11500,7 +11503,7 @@ async function handleCalendlyPrimary(req, res) {
         const { accounts } = await loadCalendlyState(db, userEmail);
         if (!accounts.some(a => a.accountId === accountId))
             return res.status(404).json({ success: false, message: 'That Calendly account is not connected.' });
-        await setUserSecrets(db, userEmail, { integrations: { calendlyPrimaryId: accountId, bookingProvider: 'calendly' } });
+        await setUserSecrets(db, userEmail, { integrations: { calendlyPrimaryId: accountId, ...((await loadBookingSides(db, userEmail)).both ? {} : { bookingProvider: 'calendly' }) } });
         return res.json({ success: true });
     } catch (err) {
         console.error('[CalendlyPrimary]', err.message);
@@ -11607,11 +11610,17 @@ function calcomAsAccount(c) {
 }
 
 async function loadBookingSides(db, ownerEmail) {
-    if (!ownerEmail) return { calendly: [], calcom: [], active: 'calendly' };
+    if (!ownerEmail) return { calendly: [], calcom: [], active: 'calendly', both: false, sales: 'calendly', support: 'calcom' };
     const calendly = (await loadCalendlyState(db, ownerEmail)).accounts;
     const integ = (await getUserSecrets(db, ownerEmail))?.integrations || {};
     const cal = calcomAsAccount(integ.calcom);
-    return { calendly, calcom: cal ? [cal] : [], active: integ.bookingProvider === 'calcom' ? 'calcom' : 'calendly' };
+    const sales = integ.salesCalendar === 'calcom' ? 'calcom' : 'calendly';
+    return {
+        calendly, calcom: cal ? [cal] : [],
+        active: integ.bookingProvider === 'calcom' ? 'calcom' : 'calendly',
+        both: integ.bookingProvider === 'both',
+        sales, support: integ.supportCalendar === 'calendly' || integ.supportCalendar === 'calcom' ? integ.supportCalendar : (sales === 'calcom' ? 'calendly' : 'calcom'),
+    };
 }
 
 // Accounts that take NEW bookings: the active provider, or the other one if the active one has nothing usable.
@@ -11628,36 +11637,19 @@ async function getAllBookingAccounts(db, ownerEmail) {
     return [...sides.calendly, ...sides.calcom];
 }
 
-// Per-agent booking calendar (like Chatbase's separate Calendly / Cal.com actions).
-// behaviorConfig.bookingCalendar: '' (account default) | 'calendly' | 'calcom' | 'both' (+ calendlyWhen / calcomWhen rules)
-async function pickAgentCalendar(db, ownerEmail, config, { userMsg, history = [], modelKey }) {
-    const mode = config.bookingCalendar;
-    if (!['calendly', 'calcom', 'both'].includes(mode)) {
-        return { account: (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0] || null };
-    }
+// Which calendar(s) an agent offers. behaviorConfig.bookingCalendar: '' (account setting) | 'calendly' | 'calcom' | 'both'.
+// With 'both' the visitor picks Sales or Technical support with buttons; the owner maps each to a calendar. No AI guessing.
+async function pickAgentCalendar(db, ownerEmail, config) {
     const sides = await loadBookingSides(db, ownerEmail);
-    const calendly = sides.calendly.find(a => a.eventTypeUri) || null;
-    const calcom = sides.calcom.find(a => a.eventTypeUri) || null;
-    if (mode === 'calendly') return { account: calendly };
-    if (mode === 'calcom') return { account: calcom };
-    if (!calendly || !calcom) return { account: calendly || calcom };
-
-    const rules = `A = "${calendly.eventTypeName || 'Meeting A'}". Use when: ${String(config.calendlyWhen || 'not specified').slice(0, 500)}\n`
-        + `B = "${calcom.eventTypeName || 'Meeting B'}". Use when: ${String(config.calcomWhen || 'not specified').slice(0, 500)}`;
-    try {
-        const chat = [...history.slice(-6).map(m => `${m.role}: ${String(m.content || '').slice(0, 400)}`), `user: ${String(userMsg || '').slice(0, 800)}`].join('\n');
-        const { msg } = await callLLM({
-            modelKey, maxTokens: 200, temperature: 0,
-            messages: [
-                { role: 'system', content: `Pick which meeting the visitor needs.\n${rules}\nAnswer with exactly one word: A, B, or ASK if it is not clear.` },
-                { role: 'user', content: chat },
-            ],
-        });
-        const answer = String(msg?.content || '').trim().toUpperCase();
-        if (answer === 'A') return { account: calendly };
-        if (answer === 'B') return { account: calcom };
-    } catch (e) { console.warn('[Calcom/Pick]', e.message); }
-    return { account: null, ask: [calendly.eventTypeName || 'Meeting A', calcom.eventTypeName || 'Meeting B'] };
+    const first = side => sides[side].find(a => a.eventTypeUri) || null;
+    const mode = config.bookingCalendar || (sides.both ? 'both' : sides.active);
+    if (mode !== 'both') return { account: config.bookingCalendar ? first(mode) : first(mode) || first(mode === 'calcom' ? 'calendly' : 'calcom') };
+    const options = [
+        { label: 'Sales', account: first(sides.sales) },
+        { label: 'Technical support', account: first(sides.support) },
+    ];
+    if (options.every(o => o.account) && sides.sales !== sides.support) return { account: options[0].account, options };
+    return { account: first('calendly') || first('calcom') };
 }
 
 async function refreshCalcomToken(account, ownerEmail, db) {
@@ -11801,7 +11793,7 @@ async function handleCalcomCallback(req, res) {
             durationMinutes: chosen?.durationMinutes || 30,
             eventTypeSchedulingUrl: chosen?.schedulingUrl || null,
         });
-        await setUserSecrets(db, email, { integrations: { calcom: account, bookingProvider: 'calcom' } });
+        await setUserSecrets(db, email, { integrations: { calcom: account, ...(previous && (await loadBookingSides(db, email)).both ? {} : { bookingProvider: 'calcom' }) } });
         await db.collection('users').doc(email).set({ integrations: { calcom: publicIntegrationFlag(true) } }, { merge: true });
         return res.redirect(302, `${appUrl}?calcom_connected=1${chosen ? '' : '&calcom_no_event=1'}`);
     } catch (err) {
@@ -11829,6 +11821,8 @@ async function handleCalcomStatus(req, res) {
             eventTypes, eventTypesError,
             active: sides.active === 'calcom' || !sides.calendly.length,
             hasCalendly: sides.calendly.length > 0,
+            provider: sides.both ? 'both' : (sides.active === 'calcom' || !sides.calendly.length ? 'calcom' : 'calendly'),
+            sales: sides.sales, support: sides.support,
         });
     } catch (err) {
         console.error('[CalcomStatus]', err.message);
@@ -11839,7 +11833,7 @@ async function handleCalcomStatus(req, res) {
 // POST /api/integrations/calcom-settings  { userEmail, eventTypeId? , provider? }
 async function handleCalcomSettings(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { userEmail, eventTypeId, provider } = req.body || {};
+    const { userEmail, eventTypeId, provider, salesCalendar, supportCalendar } = req.body || {};
     if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
     if (!(await requireAuth(req, res, { matches: [userEmail], ownerOnly: true }))) return;
     try {
@@ -11853,7 +11847,11 @@ async function handleCalcomSettings(req, res) {
             patch.calcom = { eventTypeId: chosen.id, eventTypeName: chosen.name, durationMinutes: chosen.durationMinutes, eventTypeSchedulingUrl: chosen.schedulingUrl };
             for (const k of [...calendlySlotCache.keys()]) if (k.startsWith('calcom|')) calendlySlotCache.delete(k);
         }
-        if (provider === 'calcom' || provider === 'calendly') patch.bookingProvider = provider;
+        if (['calcom', 'calendly', 'both'].includes(provider)) patch.bookingProvider = provider;
+        if (['calcom', 'calendly'].includes(salesCalendar) && ['calcom', 'calendly'].includes(supportCalendar)) {
+            patch.salesCalendar = salesCalendar;
+            patch.supportCalendar = supportCalendar;
+        }
         await setUserSecrets(db, userEmail, { integrations: patch });
         return res.json({ success: true });
     } catch (err) {
@@ -14523,8 +14521,9 @@ async function handleCalendlyPublicBook(req, res) {
             return res.status(403).json({ success: false, code: 'booking_disabled', message: 'Booking is not available for this agent.' });
 
         const mode = behavior.bookingCalendar;
+        const offersBoth = mode === 'both' || (!mode && (await loadBookingSides(db, ownerEmail)).both);
         const wanted = mode === 'calendly' || mode === 'calcom' ? mode
-            : mode === 'both' && (provider === 'calendly' || provider === 'calcom') ? provider : null;
+            : offersBoth && (provider === 'calendly' || provider === 'calcom') ? provider : null;
         const account = wanted
             ? (await loadBookingSides(db, ownerEmail))[wanted].find(a => a.eventTypeUri)
             : (await getBookingAccounts(db, ownerEmail, { bookableOnly: true }))[0];
