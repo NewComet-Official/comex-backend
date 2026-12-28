@@ -4,6 +4,7 @@ import dns from 'dns';
 import { createHelpdesk, publicAgentProfile, limitImages, isTicket } from '../lib/helpdesk.js';
 import { procedureInstructions, usesBuiltinActions, linkedActionIds, takeProcedureMarkers } from '../lib/procedures.js';
 import { createMcp } from '../lib/mcp.js';
+import { createWhop } from '../lib/whop.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
 // Vercel Function configuration. Hobby plan clamps to 10s; Pro allows up to 60s.
@@ -3067,6 +3068,7 @@ function toolCaption(name, args, ctx) {
             return `Searching the web for "${q.length > 40 ? q.slice(0, 40) + '…' : q}"…`;
         }
         if (TOOL_CAPTIONS[name]) return TOOL_CAPTIONS[name];
+        if (name.startsWith('whop_')) return 'Checking Whop…';
         const actionDef = (ctx?.agentActionsList || []).find(a => actionFunctionName(a) === name);
         if (actionDef?.name) return `Using ${String(actionDef.name).replace(/[_-]+/g, ' ').trim().slice(0, 40)}…`;
     } catch { /* fall through */ }
@@ -3081,6 +3083,7 @@ async function executeAnyTool(name, args, ctx) {
         case 'capture_lead': return toolCaptureLead(ctx, args);
         case 'send_email':   return toolSendEmail(ctx, args);
     }
+    if (ctx.whop && name.startsWith('whop_')) return whop.runTool(name, args, ctx);
     const actionDef = (ctx.agentActionsList || []).find(a => actionFunctionName(a) === name);
     if (actionDef) return executeAgentAction(actionDef, args);
     return { success: false, error: `Unknown tool "${name}".` };
@@ -3389,6 +3392,14 @@ async function handleZapier(req, res, path) {
 
 const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
 
+const whop = createWhop({
+    getDb, requireAuth, isRateLimited: isRateLimitedDistributed,
+    sendEmail: m => sendResendEmailOrThrow({ from: process.env.RESEND_FROM_EMAIL || 'Mebor AI <noreply@meboragents.com>', ...m }),
+    notify: notifyOwnerAndEmployees, readRawBody: readSlackRawBody, verifySignature: verifyWhopSignature,
+    arrayUnion: (...v) => admin.firestore.FieldValue.arrayUnion(...v),
+    canUseModel: key => AGENT_CAPABLE_MODELS.has(MODEL_REGISTRY[key] ? key : DEFAULT_MODEL_KEY),
+});
+
 export default async function handler(req, res) {
     const path = req.url.split('?')[0].replace(/\/$/, '');
     if (path === '/api/mcp' || path.startsWith('/api/mcp/')) return handleMcp(req, res, path);
@@ -3405,6 +3416,9 @@ export default async function handler(req, res) {
     if (path === '/api/models')                   return handleModels(req, res);
     if (path.startsWith('/api/telegram/webhook/')) return handleTelegramWebhook(req, res, path);
     if (path === '/api/webhooks/whop')            return handleWhopWebhook(req, res);
+    if (path === '/api/webhooks/whop-connect')    return whop.webhook(req, res);
+    if (path === '/api/oauth/whop/callback')      return whop.callback(req, res);
+    if (path.startsWith('/api/whop/'))            return whop.handle(req, res, path.slice('/api/whop/'.length));
     if (path === '/api/email/poll-worker')        return handleEmailPollWorker(req, res);
     if (path === '/api/knowledge/ingest-worker')  return handleKnowledgeIngestWorker(req, res);
     if (path === '/api/slack/events')             return handleSlackWebhook(req, res);
@@ -10600,6 +10614,10 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     }
     sysPrompt += procedureInstructions({ procedures, actions: agentActionsList, actionFunctionName, handoffEnabled: humanHandoffEnabled, source, timezone, agentName: botName });
     const linkedIds = linkedActionIds(procedures);
+    const whopConn = AGENT_CAPABLE_MODELS.has(modelKey)
+        ? await whop.forAgent(ownerEmail, businessId).catch(e => { console.error('[Whop/Agent]', e.message); return null; })
+        : null;
+    if (whopConn) sysPrompt += whop.prompt;
 
     // Carry out [[live_chat]] / [[create_ticket]] markers from the model's reply.
     const runProcedureActions = async (text) => {
@@ -10634,16 +10652,18 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     const procedureLoop = !toolsConfig.agentLoop && linkedActions.length > 0;
     const agentActionToolDefs = buildAgentActionToolDefs(procedureLoop ? linkedActions : agentActionsList);
     const _builtinDefs = buildBuiltinToolDefs(toolsConfig);
-    const _agentEligible = (!!toolsConfig.agentLoop || procedureLoop)
+    const _whopDefs = whopConn ? whop.TOOLS : [];
+    const _loopBuiltins = toolsConfig.agentLoop || procedureLoop ? _builtinDefs : [];
+    const _agentEligible = (!!toolsConfig.agentLoop || procedureLoop || !!whopConn)
         && AGENT_CAPABLE_MODELS.has(modelKey)
         && !isBookingConversation
-        && (_builtinDefs.length + agentActionToolDefs.length) > 0;
+        && (_loopBuiltins.length + agentActionToolDefs.length + _whopDefs.length) > 0;
     if (_agentEligible) {
         try {
             const loop = await runAgentLoop({
                 modelKey, sysPrompt, history: safeHistory, userMsg: llmUserMsg,
-                tools: [..._builtinDefs, ...agentActionToolDefs],
-                ctx: { db, businessId, botName, ownerEmail, convId, source, agentActionsList },
+                tools: [..._loopBuiltins, ...agentActionToolDefs, ..._whopDefs],
+                ctx: { db, businessId, botName, ownerEmail, convId, source, agentActionsList, whop: whopConn, realConversation: !!conversationId },
                 onStatus,
             });
             let finalAnswer = await recoverWeakReply({
