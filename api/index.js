@@ -10097,7 +10097,7 @@ async function generateBotReplyRouted(options, box) {
     }
     return result;
 }
-async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false, deferHandoff = false, image = '' }) {
+async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false, deferHandoff = false, image = '', identityToken = '' }) {
     const convId = conversationId || `conv-${Date.now()}`;
     const meta = {};
 
@@ -10385,7 +10385,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     const useCalendarWidget = !!calendarWidget && source !== 'telegram' && source !== 'email';
     if (calendlySlotsAccount) {
         const lastAsstForSlots = [...safeHistory].reverse().find(m => m.role === 'assistant')?.content || '';
-        if (CALENDLY_INTENT_RE.test(userMsg) || CALENDLY_INTENT_RE.test(lastAsstForSlots)) {
+        if (wantsBookingCard(userMsg, lastAsstForSlots)) {
             try {
                 slotCtx = await buildCalendlySlotContext(db, ownerEmail, calendlySlotsAccount, timezone, { widget: useCalendarWidget });
                 sysPrompt += slotCtx.prompt;
@@ -10617,7 +10617,13 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     const whopConn = AGENT_CAPABLE_MODELS.has(modelKey)
         ? await whop.forAgent(ownerEmail, businessId).catch(e => { console.error('[Whop/Agent]', e.message); return null; })
         : null;
-    if (whopConn) sysPrompt += whop.prompt;
+    const whopIdentity = whopConn ? whop.identify(whopConn, identityToken) : null;
+    const whopSeen = []; // links that Whop tools returned for this reply
+    const knownText = sysPrompt;
+    if (whopConn) sysPrompt += whop.promptFor(whopConn, whopIdentity);
+    const guardWhop = async text => whopConn
+        ? whop.guardLinks(whopConn, text, { userMsg, known: knownText, history: safeHistory, seen: whopSeen })
+        : text;
 
     // Carry out [[live_chat]] / [[create_ticket]] markers from the model's reply.
     const runProcedureActions = async (text) => {
@@ -10652,7 +10658,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     const procedureLoop = !toolsConfig.agentLoop && linkedActions.length > 0;
     const agentActionToolDefs = buildAgentActionToolDefs(procedureLoop ? linkedActions : agentActionsList);
     const _builtinDefs = buildBuiltinToolDefs(toolsConfig);
-    const _whopDefs = whopConn ? whop.TOOLS : [];
+    const _whopDefs = whopConn ? whop.toolsFor(whopConn, whopIdentity) : [];
     const _loopBuiltins = toolsConfig.agentLoop || procedureLoop ? _builtinDefs : [];
     const _agentEligible = (!!toolsConfig.agentLoop || procedureLoop || !!whopConn)
         && AGENT_CAPABLE_MODELS.has(modelKey)
@@ -10663,7 +10669,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
             const loop = await runAgentLoop({
                 modelKey, sysPrompt, history: safeHistory, userMsg: llmUserMsg,
                 tools: [..._loopBuiltins, ...agentActionToolDefs, ..._whopDefs],
-                ctx: { db, businessId, botName, ownerEmail, convId, source, agentActionsList, whop: whopConn, realConversation: !!conversationId },
+                ctx: { db, businessId, botName, ownerEmail, convId, source, agentActionsList, whop: whopConn, whopIdentity, whopSeen, userMsg, realConversation: !!conversationId },
                 onStatus,
             });
             let finalAnswer = await recoverWeakReply({
@@ -10677,7 +10683,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
                 ],
             }) || emptyReplyFallback(userMsg);
             const procedureResult = await runProcedureActions(finalAnswer);
-            finalAnswer = finishSlots(procedureResult.answer);
+            finalAnswer = finishSlots(await guardWhop(procedureResult.answer));
             const uniqueSources = [...new Set(loop.sources)].slice(0, 4);
             if (uniqueSources.length) finalAnswer += '\n\nSources:\n' + uniqueSources.map(u => `- ${u}`).join('\n');
             await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source, ...procedureResult.log });
@@ -10872,7 +10878,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
                 (executed.every(e => e.result?.success)
                     ? "Done — that action completed successfully."
                     : "I wasn't able to complete that action. Please try again or contact support."));
-            const finalAnswer = finishSlots(procedureResult.answer);
+            const finalAnswer = finishSlots(await guardWhop(procedureResult.answer));
 
             await logChat(db, businessId, convId, userMsg, finalAnswer, true, false, { source, ...procedureResult.log });
             return {
@@ -10894,7 +10900,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         baseMessages,
     }) || emptyReplyFallback(userMsg);
     const procedureResult = await runProcedureActions(answer);
-    answer = finishSlots(procedureResult.answer);
+    answer = finishSlots(await guardWhop(procedureResult.answer));
     await logChat(db, businessId, convId, userMsg, answer, true, false, { source, ...procedureResult.log });
     return { answer, meta: { ...meta, ...procedureResult.meta, _agent: routedAgent?.name || null } };
 }
@@ -11046,6 +11052,8 @@ async function handleChat(req, res) {
     const wantsCalendarWidget = req.body?.calendarWidget === true;
     // Tells the page how many files reached the model, so a missing value exposes an outdated server.
     const fileInfo = userMode ? { _files: sanitizeAttachments(attachments).length } : {};
+    // Signed by the business's own server; it says which Whop customer is logged in.
+    const identityToken = typeof req.body?.identityToken === 'string' ? req.body.identityToken.slice(0, 2000) : '';
 
     // Streaming mode (used by the website widget): newline-delimited JSON. Zero or more
     // {"type":"status","caption":…} lines while tools run, then one {"type":"final",…} line
@@ -11061,7 +11069,7 @@ async function handleChat(req, res) {
         try {
             const result = await generateBotReply({
                 db, businessId, userMsg, history,
-                conversationId: convId, source, userModeAccess, attachments, image, timezone: customerTz, calendarWidget: wantsCalendarWidget,
+                conversationId: convId, source, userModeAccess, attachments, image, timezone: customerTz, calendarWidget: wantsCalendarWidget, identityToken,
                 onStatus: s => send({ type: 'status', tool: s?.tool || null, caption: String(s?.caption || '').slice(0, 120) }),
             });
             const answer = result.answer || emptyReplyFallback(userMsg);
@@ -11086,6 +11094,7 @@ async function handleChat(req, res) {
             image,
             timezone: customerTz,
             calendarWidget: wantsCalendarWidget,
+            identityToken,
         });
         const answer = result.answer || emptyReplyFallback(userMsg);
         return res.json({ success: true, answer, reply: answer, ...result.meta, ...fileInfo });
@@ -14245,7 +14254,14 @@ const CALENDLY_MAX_SLOT_DAYS     = 8;
 const CALENDLY_MAX_SLOTS_PER_DAY = 6;
 const CALENDLY_WIDGET_MAX_SLOTS_PER_DAY = 40; // the interactive calendar shows every time of a day, not a sample
 const CALENDLY_SLOT_CACHE_MS     = 60 * 1000;
-const CALENDLY_INTENT_RE = /\b(book|booking|booked|schedul\w*|appointments?|meetings?|demo|call|slots?|availab\w*|reserve|consultations?|calendly)\b|calendly\.com|\bcal\.com/i;
+// Show the calendar only when the visitor asks to book, or answers a booking offer.
+// Words like "available" or "call" on their own used to open it under unrelated replies.
+function wantsBookingCard(userMsg, lastAssistant) {
+    const msg = String(userMsg || '');
+    if (/\b(book|booking|re-?schedul\w*|schedul\w*|appointments?|meetings?|consultations?|calendly|time ?slots?)\b|calendly\.com|\bcal\.com|\b(a|an) (quick |short )?(demo|call)\b|\bcall me\b/i.test(msg)) return true;
+    if (!/\b(book\w*|schedul\w*|appointment|meeting|pick a (date|day|time)|which (day|date|time))\b/i.test(String(lastAssistant || ''))) return false;
+    return /^\s*(yes|yeah|yep|sure|ok|okay|please)\b|\b(today|tomorrow|next week|morning|afternoon|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\b\d{1,2}(:\d{2})?\s*(am|pm)\b/i.test(msg);
+}
 const calendlySlotCache = new Map();
 
 // Active, personal (not group / one-off) event types. Hidden ("secret") ones are fine.
