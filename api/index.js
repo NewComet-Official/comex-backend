@@ -3400,6 +3400,27 @@ const whop = createWhop({
     canUseModel: key => AGENT_CAPABLE_MODELS.has(MODEL_REGISTRY[key] ? key : DEFAULT_MODEL_KEY),
 });
 
+// POST /api/whop/identity { email }: signs the logged-in MeborAgents user for our own site's chat widget.
+async function handleSiteIdentity(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email) return res.status(400).json({ success: false, message: 'Missing email.' });
+    if (!await requireAuth(req, res, { matches: [email], ownerOnly: true })) return;
+    try {
+        const db = getDb();
+        const [bot, user] = await Promise.all([
+            db.collection('user_bots').doc(process.env.SITE_AGENT_ID || 'newcomet_DonDeleteMe').get(),
+            db.collection('users').doc(email).get(),
+        ]);
+        const membershipId = user.data()?.entitlement?.whopMembershipId;
+        const token = bot.exists && membershipId ? await whop.signFor(bot.data().owner, membershipId, process.env.WHOP_COMPANY_ID) : null;
+        return res.json({ success: true, token });
+    } catch (e) {
+        console.error('[Whop/Identity]', e.message);
+        return res.status(500).json({ success: false, message: 'Could not sign you in to the chat.' });
+    }
+}
+
 export default async function handler(req, res) {
     const path = req.url.split('?')[0].replace(/\/$/, '');
     if (path === '/api/mcp' || path.startsWith('/api/mcp/')) return handleMcp(req, res, path);
@@ -3418,6 +3439,7 @@ export default async function handler(req, res) {
     if (path === '/api/webhooks/whop')            return handleWhopWebhook(req, res);
     if (path === '/api/webhooks/whop-connect')    return whop.webhook(req, res);
     if (path === '/api/oauth/whop/callback')      return whop.callback(req, res);
+    if (path === '/api/whop/identity')           return handleSiteIdentity(req, res);
     if (path.startsWith('/api/whop/'))            return whop.handle(req, res, path.slice('/api/whop/'.length));
     if (path === '/api/email/poll-worker')        return handleEmailPollWorker(req, res);
     if (path === '/api/knowledge/ingest-worker')  return handleKnowledgeIngestWorker(req, res);
