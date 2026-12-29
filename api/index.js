@@ -10110,7 +10110,7 @@ function ticketPrompt({ liveChat = false, email = false } = {}) {
 - First try to solve it yourself. If you can, just solve it: asking for a ticket or a person does not change that.
 - You are CERTAIN you cannot solve it (it needs account access, payment changes or another action you can't do, it needs a person's decision, or your solution clearly did not work): pass it on in this same reply, without asking permission. ${email ? 'Their email address is already known.' : "If you don't have their name and email, ask for them in the same reply, but still include the marker now."}
 - You are UNSURE whether you can solve it: give your best help, say you are not certain, and ask whether they would like a ticket. Include the marker once they say yes or ask for one.
-- To pass it on, end the reply with this marker on its own line: [[ticket: one-line summary of the problem | name | email]].${liveChat ? '\n- If they want to chat live with a person now instead, and the rules above allow passing it on, end with [[live_chat]].' : ''}
+- To pass it on, end the reply with this marker on its own line: [[ticket: <one-line summary of the problem> | <customer's name> | <customer's email>]]. Replace each <...> with what the customer really told you, and leave the name or email empty if you don't know it.${liveChat ? '\n- If they want to chat live with a person now instead, and the rules above allow passing it on, end with [[live_chat]].' : ''}
 - Once a problem has been passed on, don't add a marker for it again unless there is new information.
 - The system removes the marker and does the rest. Never say you have created, flagged, passed on or forwarded anything unless that reply contains a marker.`;
 }
@@ -10119,12 +10119,27 @@ const LIVE_MARKER_RE = /\[\[\s*live_chat\s*\]\]/gi;
 // Backstop for a model that says it did it but left out the marker.
 const TICKET_CLAIM_RE = /\b(?:i(?:['’]ve| have)|i(?:['’]m| am) (?:now )?)\s*(?:now |just |gone ahead and )?(?:flagged|passed|forwarded|escalated|logged|raised|created|opened|submitted|flagging|passing|forwarding|escalating|logging|raising|creating|opening|submitting)\b[^.!?\n]{0,60}?\b(?:team|ticket|support)\b/i;
 
+// Template words a model may copy instead of real details.
+const PLACEHOLDER_RE = /^<.*>$|^(?:(?:your|their|customer(?:['’]s)?|full|user) )?(?:name|e-?mail(?: address)?)$|^(?:unknown|n\/?a|none|not (?:provided|given|known))$/i;
+const NO_NAME = ['Website visitor', 'Customer', 'name']; // requestors that still need a real name
+// "Atharva Singh, atharva@example.com" → "Atharva Singh"
+const NAME_EMAIL_RE = /^\s*(?:(?:my name is|i am|i['’]m|name\s*:)\s*)?(\p{L}[\p{L}\p{M}.'’-]*(?:\s+\p{L}[\p{L}\p{M}.'’-]*){0,3})\s*(?:[,;|\n]|\s-\s|\sand\s)\s*(?:(?:my )?e-?mail(?: address)?(?:\s+is|\s*:)?\s*)?[^\s@,]+@[^\s@,]+\.\p{L}{2,}[\s.]*$/iu;
+function customerName(contact, history, userMsg) {
+    const marked = String(contact || '').split(',')[0].trim();
+    if (marked && !marked.includes('@') && !PLACEHOLDER_RE.test(marked)) return marked;
+    const said = [userMsg, ...(history || []).filter(m => m.role === 'user').map(m => m.content || m.text).reverse()];
+    for (const m of said) {
+        const name = String(m || '').match(NAME_EMAIL_RE)?.[1]?.trim();
+        if (name && !/^(yes|yeah|sure|ok|okay|here|hi|hey|hello|thanks|it['’]?s)\b/i.test(name) && !PLACEHOLDER_RE.test(name)) return name;
+    }
+    return '';
+}
 function takeTicketMarkers(text) {
     let ticket = null, liveChat = false;
     const clean = String(text || '')
         .replace(TICKET_MARKER_RE, (_, body) => {
             const [summary = '', ...who] = body.split('|').map(v => v.trim());
-            ticket = { summary: summary.slice(0, 300), contact: who.filter(Boolean).join(', ').slice(0, 200) };
+            ticket = { summary: summary.slice(0, 300), contact: who.filter(v => v && !PLACEHOLDER_RE.test(v)).join(', ').slice(0, 200) };
             return '';
         })
         .replace(LIVE_MARKER_RE, () => { liveChat = true; return ''; })
@@ -10222,12 +10237,14 @@ async function generateBotReplyRouted(options, box) {
         result = await replyWithTickets({...options,history,deferHandoff:true});
     }
     catch (err) { console.error('[Helpdesk/Reply]', err.message); result = {answer:"I couldn't complete that request. Would you like me to pass it to our team?",meta:{}}; }
+    // Name the ticket after the customer, including when they give it after the ticket was opened.
+    if ((result.meta?._ticket || session.state.isTicket) && NO_NAME.includes(session.state.requestor)) {
+        const name = customerName(result.meta?._ticket?.contact, options.history, userMsg);
+        if (name) await helpdesk.receiveName(session, name).catch(e => console.warn('[Ticket/Name]', e.message));
+    }
     if (result.meta?._ticket) {
         const { summary, contact } = result.meta._ticket;
         delete result.meta._ticket;
-        const name = String(contact || '').split(',')[0].trim();
-        if (name && !name.includes('@') && ['Website visitor', 'Customer'].includes(session.state.requestor))
-            await helpdesk.receiveName(session, name).catch(() => {});
         session.state.handoffReason = [summary || session.state.lastMessage, contact && `Contact: ${contact}`].filter(Boolean).join(' | ');
         await session.r.set({ handoffReason: session.state.handoffReason }, { merge: true });
         const ticketOutcome = await helpdesk.finish(session, result, true, { pause: false });
