@@ -10446,13 +10446,13 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         sysPrompt += `\n\nTHIS IS A REPLY TO A ZENDESK SUPPORT TICKET. Write a clear, polite, professional reply to the customer as a support agent would. Use plain text only: no Markdown, no headings, no tables, no code fences. Keep paragraphs short, start with a brief greeting and end with a brief sign-off. Do NOT mention chat, widgets, or "typing". If you cannot answer from the provided knowledge, say honestly that a member of the team will follow up instead of guessing.`;
     }
 
+
+    // When a procedure uses live chat or tickets, it decides what "talk to a human" does (e.g. business hours).
+    const procedureBuiltins = usesBuiltinActions(procedures);
     if (humanHandoffEnabled && !procedureBuiltins && !userModeAccess && TICKET_CHANNELS.includes(source)) {
         sysPrompt += ticketPrompt({ liveChat: deferHandoff && source !== 'telegram' });
         Object.assign(ticketState, { on: true, ownerEmail, botName });
     }
-
-    // When a procedure uses live chat or tickets, it decides what "talk to a human" does (e.g. business hours).
-    const procedureBuiltins = usesBuiltinActions(procedures);
     {
         const _pinned = (files.length || image) ? null : findPinnedAnswer(pinnedQA, userMsg);
         if (_pinned) {
