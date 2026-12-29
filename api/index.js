@@ -10213,6 +10213,13 @@ async function generateBotReplyRouted(options, box) {
     const session = await helpdesk.incoming(db, {businessId, source, conversationId, userMsg, route:options.helpdeskRoute, image:options.image});
     if (session) box.session = session;
     if (!session) return replyWithTickets(options);
+    // Ticket number and the card the website chat shows for it.
+    const ticketCard = async summary => {
+        const ticketNo = session.state.ticketNo || 'MB-' + String(session.r.id || session.r.path.split('/').pop()).slice(0, 6).toUpperCase();
+        await session.r.set({ ticketNo }, { merge: true });
+        session.state.ticketNo = ticketNo;
+        return { number: ticketNo, date: new Date().toISOString(), summary: String(summary || '').slice(0, 200) };
+    };
     if (session.state.awaitingCustomerName) {
         if (!await helpdesk.receiveName(session, userMsg)) {
             const answer = 'What name should I put on your support ticket? You can also say skip.';
@@ -10222,7 +10229,7 @@ async function generateBotReplyRouted(options, box) {
         await helpdesk.finish(session, null, true);
         const requestId = await helpdesk.handoff(db, session);
         await notifyHelpdeskHandoff(db,session,session.state.explicitHandoff);
-        return {answer:'Thanks. I’ve flagged this for our team.',meta:source==='web'?{_humanRequested:true,_requestId:requestId}:{}};
+        return {answer:'Thanks. I’ve flagged this for our team.',meta:source==='web'?{_humanRequested:true,_requestId:requestId,_ticketCard:await ticketCard(session.state.handoffReason || session.state.lastMessage)}:{}};
     }
     if (session.state.aiPaused) {
         if (source === 'web') {
@@ -10250,7 +10257,8 @@ async function generateBotReplyRouted(options, box) {
         const ticketOutcome = await helpdesk.finish(session, result, true, { pause: false });
         if (ticketOutcome.silent) return { answer: '', meta: { _helpdeskSilent: true } }; // a team member took over meanwhile
         await notifyHelpdeskHandoff(db, session, true);
-        return result;
+        const card = await ticketCard(summary || session.state.lastMessage);
+        return source === 'web' ? { ...result, meta: { ...result.meta, _ticketCard: card } } : result;
     }
     const requested = !!result.meta?._humanRequested;
     if (requested && !session.state.customerName && !options.helpdeskRoute?.requestor) {
@@ -10273,7 +10281,7 @@ async function generateBotReplyRouted(options, box) {
         if (result.meta?._requestId) await session.r.set({requestId:result.meta._requestId},{merge:true});
         if (source === 'web') {
             const requestId = result.meta?._requestId || await helpdesk.handoff(db, session);
-            return {...result,meta:{...result.meta,_humanRequested:true,_requestId:requestId}};
+            return {...result,meta:{...result.meta,_humanRequested:true,_requestId:requestId,_ticketCard:await ticketCard(session.state.handoffReason || session.state.lastMessage)}};
         }
     }
     return result;
