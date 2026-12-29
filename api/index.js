@@ -3390,7 +3390,7 @@ async function handleZapier(req, res, path) {
     }
 }
 
-const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
+const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText, sendChannel: sendHelpdeskReply }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
 
 const whop = createWhop({
     getDb, requireAuth, isRateLimited: isRateLimitedDistributed,
@@ -7811,7 +7811,9 @@ async function handleTelegramWebhook(req, res, path) {
             history,
             conversationId: `tg-${businessId}-${chatId}`,
             source: 'telegram',
+            helpdeskRoute: { chatId, requestor: [message.from?.first_name, message.from?.last_name].filter(Boolean).join(' ') || message.from?.username || 'Customer' },
         });
+        if (result?.meta?._helpdeskSilent) return res.status(200).json({ ok: true }); // a team member is replying
 
         const replyText = result?.answer || "Sorry, I couldn't respond just now.";
 
@@ -8846,6 +8848,17 @@ async function processQueuedEmail(db, queueId, item, startedAt) {
         const _emailSys = sysPrompt + webContext + (PERSONALITY_PROMPTS[_emailPersonality] || '') + INJECTION_GUARD + _emailSuffix
             + buildGroundingBlock(bot.modelKey || DEFAULT_MODEL_KEY);
         const _emailModelKey = bot.modelKey || DEFAULT_MODEL_KEY;
+        const _emailTickets = bot.behaviorConfig?.allowHumanHandoff !== false;
+        const _emailAsk = _emailSys + (_emailTickets ? ticketPrompt({ email: true }) : '');
+        const _session = await helpdesk.incoming(db, {
+            businessId: item.businessId, source: 'email', conversationId: String(item.fromEmail).toLowerCase(), userMsg: item.bodyText,
+            route: { to: item.fromEmail, subject: item.subject || '(no subject)', requestor: item.fromEmail },
+        }).catch(e => { console.error('[Email/Helpdesk]', e.message); return null; });
+        if (_session?.state.aiPaused) {
+            await queueRef.set({ status: 'skipped', reason: 'team-is-replying', skippedAt: new Date().toISOString() }, { merge: true });
+            return { skipped: 'team-is-replying' };
+        }
+        const _emailHistory = _session ? await helpdesk.context(_session) : [];
         let replyText = findPinnedAnswer(bot.pinnedQA, item.bodyText);
 
         if (!replyText) {
@@ -8855,7 +8868,7 @@ async function processQueuedEmail(db, queueId, item, startedAt) {
             if (_emailTools.agentLoop && AGENT_CAPABLE_MODELS.has(_emailModelKey) && (_defs.length + _actionDefs.length) > 0) {
                 try {
                     const loop = await runAgentLoop({
-                        modelKey: _emailModelKey, sysPrompt: _emailSys, history: [], userMsg: item.bodyText,
+                        modelKey: _emailModelKey, sysPrompt: _emailAsk, history: _emailHistory, userMsg: item.bodyText,
                         tools: [..._defs, ..._actionDefs],
                         ctx: {
                             db, businessId: item.businessId,
@@ -8877,13 +8890,38 @@ async function processQueuedEmail(db, queueId, item, startedAt) {
             const choice = await callLLM({
                 modelKey: _emailModelKey,
                 messages: [
-                    { role: 'system', content: _emailSys },
+                    { role: 'system', content: _emailAsk },
+                    ..._emailHistory,
                     { role: 'user', content: item.bodyText },
                 ],
                 enableBookingTool: false,
                 temperature: LLM_CHAT_TEMPERATURE,
             });
             replyText = choice?.content?.trim() || 'Thanks for your message.';
+        }
+
+        const _found = takeTicketMarkers(replyText);
+        const _ticket = !_emailTickets ? null : _found.ticket || (TICKET_CLAIM_RE.test(_found.text) ? ticketFromChat(_emailHistory, item.bodyText) : null);
+        replyText = _found.text || "I've passed this to our team so they can follow up.";
+        if (_ticket && !_session) {
+            _ticket.contact = [_ticket.contact.split(',')[0].replace(/\S+@\S+/, '').trim(), item.fromEmail].join(', ');
+            try {
+                await createInboxTicket(db, { ownerEmail: item.ownerEmail, businessId: item.businessId, botName: item.botName || bot.displayName || bot.name || 'Email Agent',
+                    channel: 'email', conversationId: `email-${String(item.fromEmail).toLowerCase()}`, ticket: _ticket, history: _emailHistory, userMsg: item.bodyText });
+            } catch (e) {
+                console.error('[Email/Ticket]', e.message);
+                replyText = "Thanks for your message. I couldn't reach our team just now, so please email us again shortly.";
+            }
+        }
+        if (_session) {
+            if (_ticket) _session.state.handoffReason = _ticket.summary;
+            const shown = requireHumanApproval ? `[Draft, waiting for approval]\n${replyText}` : replyText;
+            const done = await helpdesk.finish(_session, { answer: shown }, !!_ticket, { pause: false });
+            if (done.silent) return { skipped: 'team-is-replying' };
+            if (_ticket) {
+                await notifyHelpdeskHandoff(db, _session, true);
+                await titleTicket(_session.r, [item.bodyText], item.fromEmail).catch(e => console.warn('[TicketTitle]', e.message));
+            }
         }
 
         const nowISO = new Date().toISOString();
@@ -9997,7 +10035,20 @@ async function hasUserModeAccess(req, db, botData) {
     return ctx.ownerEmail === botData.owner;
 }
 
-const helpdesk = createHelpdesk({ getDb, verifyIdToken, resolveOwnerContext, ensureHumanRequest, sendMetaText, titleTicket });
+// Sends a Helpdesk team reply back over Telegram or email.
+async function sendHelpdeskReply(t, owner, text) {
+    const db = getDb();
+    if (t.channel === 'telegram') {
+        const bot = (await db.collection('user_bots').doc(t.businessId).get()).data();
+        const enc = bot?.owner === owner && bot.telegramConfig?.botTokenEnc;
+        if (!enc || !t.route?.chatId) throw new Error('Telegram is not connected for this agent.');
+        return sendTelegramMessage(decryptCredential(enc), t.route.chatId, text);
+    }
+    const cfg = (await getUserSecrets(db, owner))?.integrations?.email;
+    if (!cfg?.connected || !t.route?.to) throw new Error('The email inbox is not connected.');
+    return sendEmailViaSMTP(cfg, decryptCredential(cfg.passwordEnc), { to: t.route.to, subject: `Re: ${t.route.subject}`, text, botName: t.botName });
+}
+const helpdesk = createHelpdesk({ getDb, verifyIdToken, resolveOwnerContext, ensureHumanRequest, sendMetaText, titleTicket, sendChannel: sendHelpdeskReply });
 async function notifyHelpdeskHandoff(db, session, explicit) {
     const s=session.state, lastMessage=s.handoffReason || s.lastMessage;
     await notifyOwnerAndEmployees(db,s.owner,buildHumanRequestNotification(s.botName,lastMessage))
@@ -10051,13 +10102,102 @@ async function finishTicket(options, session, result) {
     if (title) await saveOnRequest(title);
 }
 
+// ── Passing a problem to the team: only when the agent can't solve it AND the customer wants that ──
+// web, help page, whatsapp, instagram, messenger, telegram, email → Helpdesk. slack → Inbox ticket.
+const TICKET_CHANNELS = ['web', 'whatsapp', 'instagram', 'messenger', 'telegram', 'email', 'helppage', 'slack'];
+function ticketPrompt({ liveChat = false, email = false } = {}) {
+    return `\n\nPASSING A PROBLEM TO THE TEAM:
+- First try to solve it yourself. If you can, just solve it: asking for a ticket or a person does not change that.
+- You are CERTAIN you cannot solve it (it needs account access, payment changes or another action you can't do, it needs a person's decision, or your solution clearly did not work): pass it on in this same reply, without asking permission. ${email ? 'Their email address is already known.' : "If you don't have their name and email, ask for them in the same reply, but still include the marker now."}
+- You are UNSURE whether you can solve it: give your best help, say you are not certain, and ask whether they would like a ticket. Include the marker once they say yes or ask for one.
+- To pass it on, end the reply with this marker on its own line: [[ticket: one-line summary of the problem | name | email]].${liveChat ? '\n- If they want to chat live with a person now instead, and the rules above allow passing it on, end with [[live_chat]].' : ''}
+- Once a problem has been passed on, don't add a marker for it again unless there is new information.
+- The system removes the marker and does the rest. Never say you have created, flagged, passed on or forwarded anything unless that reply contains a marker.`;
+}
+const TICKET_MARKER_RE = /\[\[\s*ticket\s*:([^\]]*)\]\]/gi;
+const LIVE_MARKER_RE = /\[\[\s*live_chat\s*\]\]/gi;
+// Backstop for a model that says it did it but left out the marker.
+const TICKET_CLAIM_RE = /\b(?:i(?:['’]ve| have)|i(?:['’]m| am) (?:now )?)\s*(?:now |just |gone ahead and )?(?:flagged|passed|forwarded|escalated|logged|raised|created|opened|submitted|flagging|passing|forwarding|escalating|logging|raising|creating|opening|submitting)\b[^.!?\n]{0,60}?\b(?:team|ticket|support)\b/i;
+
+function takeTicketMarkers(text) {
+    let ticket = null, liveChat = false;
+    const clean = String(text || '')
+        .replace(TICKET_MARKER_RE, (_, body) => {
+            const [summary = '', ...who] = body.split('|').map(v => v.trim());
+            ticket = { summary: summary.slice(0, 300), contact: who.filter(Boolean).join(', ').slice(0, 200) };
+            return '';
+        })
+        .replace(LIVE_MARKER_RE, () => { liveChat = true; return ''; })
+        .trim();
+    return { text: clean, ticket, liveChat };
+}
+function ticketFromChat(history, userMsg) {
+    const said = [...(history || []).filter(m => m.role === 'user').map(m => String(m.content || m.text || '')), String(userMsg || '')];
+    const problem = said.reduce((best, m) => m.length > best.length ? m : best, '');
+    const email = said.join(' ').match(/[^\s@,<>]+@[^\s@,<>]+\.[a-z]{2,}/i);
+    return { summary: problem.slice(0, 300), contact: email ? email[0] : '' };
+}
+
+// A ticket in the dashboard Inbox, for channels without a Helpdesk conversation.
+async function createInboxTicket(db, { ownerEmail, businessId, botName, channel, conversationId, ticket, history, userMsg }) {
+    const col = db.collection('inbox_tickets');
+    const base = 'bk_' + crypto.createHash('sha256').update(`${businessId}|${conversationId}`).digest('hex').slice(0, 24);
+    let ref = col.doc(base);
+    const old = await ref.get(), now = new Date().toISOString();
+    if (old.exists) {
+        if (old.data().status !== 'resolved') { await ref.set({ message: ticket.summary, updatedAt: now }, { merge: true }); return; }
+        ref = col.doc(`${base}_${Date.now()}`);
+    }
+    const [name = '', email = ''] = ticket.contact.includes(',') ? ticket.contact.split(',').map(v => v.trim()) : ['', ticket.contact];
+    await ref.set({
+        owner: ownerEmail, ticketNo: 'MB-' + (Date.now() % 60466176).toString(36).toUpperCase().padStart(5, '0'),
+        channel: channel === 'web' ? 'widget' : channel, botId: businessId, botName,
+        customerName: name, customerContact: email,
+        subject: (ticket.summary || 'Customer needs help').slice(0, 140), message: ticket.summary,
+        transcript: [...(history || []), { role: 'user', content: userMsg }].slice(-20).map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', text: String(m.content || '').slice(0, 1500) })),
+        status: 'open', priority: 'normal', reason: 'agent_could_not_solve',
+        source: { type: 'agent', ref: '', conversationId: conversationId || '', businessId },
+        assignee: '', notes: [], createdAt: now, updatedAt: now, createdBy: 'agent',
+    });
+    await notifyOwnerAndEmployees(db, ownerEmail, buildHumanRequestNotification(botName, ticket.summary))
+        .catch(e => console.error('[Ticket/FCM]', e.message));
+    await Promise.race([
+        escalateToZendesk(db, { ownerEmail, businessId, botName, conversationId, source: channel, lastMessage: ticket.summary }),
+        new Promise(r => setTimeout(r, 7000)),
+    ]).catch(e => console.error('[Ticket/Zendesk]', e.message));
+}
+
+// Runs the agent, then carries out any ticket or live chat marker in its reply.
+async function replyWithTickets(options) {
+    const state = {};
+    const result = await generateBotReplyCore({ ...options, ticketState: state });
+    if (!state.on) return result;
+    const { db, businessId, conversationId, source = 'web', userMsg, history, deferHandoff } = options;
+    const found = takeTicketMarkers(result.answer);
+    const ticket = found.ticket || (found.liveChat || TICKET_CLAIM_RE.test(found.text) ? ticketFromChat(history, userMsg) : null);
+    if (!ticket) return result;
+    const answer = found.text || (found.liveChat ? "I'm connecting you with our team now." : "I've passed this to our team so they can follow up.");
+    if (deferHandoff) { // the Helpdesk wrapper owns this conversation
+        const extra = found.liveChat ? { _humanRequested: true, _explicitHandoff: true } : { _ticket: ticket };
+        return { ...result, answer, meta: { ...result.meta, ...extra } };
+    }
+    try {
+        await createInboxTicket(db, { ownerEmail: state.ownerEmail, businessId, botName: state.botName, channel: source,
+            conversationId: conversationId || crypto.randomUUID(), ticket, history, userMsg });
+        return { ...result, answer };
+    } catch (e) {
+        console.error('[Ticket]', e.message);
+        return { ...result, answer: "I couldn't reach our team just now. Please try again in a moment." };
+    }
+}
+
 async function generateBotReplyRouted(options, box) {
     const { db, businessId, userMsg, conversationId, source = 'web', userModeAccess } = options;
-    if (userModeAccess || !conversationId || !['web','whatsapp','instagram','messenger'].includes(source))
-        return generateBotReplyCore(options);
+    if (userModeAccess || !conversationId || !['web','whatsapp','instagram','messenger','telegram'].includes(source))
+        return replyWithTickets(options);
     const session = await helpdesk.incoming(db, {businessId, source, conversationId, userMsg, route:options.helpdeskRoute, image:options.image});
     if (session) box.session = session;
-    if (!session) return generateBotReplyCore(options);
+    if (!session) return replyWithTickets(options);
     if (session.state.awaitingCustomerName) {
         if (!await helpdesk.receiveName(session, userMsg)) {
             const answer = 'What name should I put on your support ticket? You can also say skip.';
@@ -10079,12 +10219,15 @@ async function generateBotReplyRouted(options, box) {
     let result;
     try {
         const history = session.state.hasHumanReply ? await helpdesk.context(session) : options.history;
-        result = await generateBotReplyCore({...options,history,deferHandoff:true});
+        result = await replyWithTickets({...options,history,deferHandoff:true});
     }
-    catch (err) { console.error('[Helpdesk/Reply]', err.message); result = {answer:"I couldn't complete that request. I'll flag it for our team.",meta:{_helpdeskEscalate:true}}; }
+    catch (err) { console.error('[Helpdesk/Reply]', err.message); result = {answer:"I couldn't complete that request. Would you like me to pass it to our team?",meta:{}}; }
     if (result.meta?._ticket) {
         const { summary, contact } = result.meta._ticket;
         delete result.meta._ticket;
+        const name = String(contact || '').split(',')[0].trim();
+        if (name && !name.includes('@') && ['Website visitor', 'Customer'].includes(session.state.requestor))
+            await helpdesk.receiveName(session, name).catch(() => {});
         session.state.handoffReason = [summary || session.state.lastMessage, contact && `Contact: ${contact}`].filter(Boolean).join(' | ');
         await session.r.set({ handoffReason: session.state.handoffReason }, { merge: true });
         const ticketOutcome = await helpdesk.finish(session, result, true, { pause: false });
@@ -10093,14 +10236,13 @@ async function generateBotReplyRouted(options, box) {
         return result;
     }
     const requested = !!result.meta?._humanRequested;
-    const fallback = !requested && (!!result.meta?._helpdeskEscalate || (!result.meta?._pinned && (detectFallback((result.answer || '').replace(/can only help with questions about this business/gi, '')) || !!result.meta?._creditsExhausted || /wasn't able to complete that action|having trouble responding right now/i.test(result.answer || ''))));
-    if ((requested || fallback) && !session.state.customerName && !options.helpdeskRoute?.requestor) {
+    if (requested && !session.state.customerName && !options.helpdeskRoute?.requestor) {
         const answer = 'I’ll connect you with our team. What name should I put on your support ticket? You can also say skip.';
         await session.r.set({explicitHandoff:!!result.meta?._explicitHandoff,handoffReason:session.state.lastMessage},{merge:true});
         await helpdesk.askName(session, {answer});
         return {answer,meta:{}};
     }
-    const outcome = await helpdesk.finish(session, result, requested || fallback);
+    const outcome = await helpdesk.finish(session, result, requested);
     if (outcome.silent) {
         if (source === 'web') {
             const requestId = session.state.requestId || await helpdesk.handoff(db, session);
@@ -10108,7 +10250,7 @@ async function generateBotReplyRouted(options, box) {
         }
         return {answer:'',meta:{_helpdeskSilent:true}};
     }
-    if (requested || fallback) {
+    if (requested) {
         if (!result.answer) result.answer='I’ve flagged this for our team. Someone will help you shortly.';
         await notifyHelpdeskHandoff(db,session,!!result.meta?._explicitHandoff);
         if (result.meta?._requestId) await session.r.set({requestId:result.meta._requestId},{merge:true});
@@ -10119,7 +10261,7 @@ async function generateBotReplyRouted(options, box) {
     }
     return result;
 }
-async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false, deferHandoff = false, image = '', identityToken = '' }) {
+async function generateBotReplyCore({ db, businessId, userMsg, history = [], conversationId, source = 'web', ticketState = {}, onStatus, userModeAccess = false, attachments = [], timezone = '', calendarWidget = false, deferHandoff = false, image = '', identityToken = '' }) {
     const convId = conversationId || `conv-${Date.now()}`;
     const meta = {};
 
@@ -10281,7 +10423,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
 
     const humanHandoffEnabled = behaviorConfig.allowHumanHandoff !== false;
     sysPrompt += humanHandoffEnabled
-        ? `\n\n- If the user asks to speak with a human/person/agent, that request will be routed automatically by the system — you don't need to say anything special about it yourself.`
+        ? ''
         : `\n\n- Human agent handoff is DISABLED for this agent. If the user asks to speak with a human, a real person, or a live agent, politely explain that live handoff isn't available here right now, and offer to keep helping them yourself.`;
 
     if (agentActionsList.length) {
@@ -10304,30 +10446,13 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         sysPrompt += `\n\nTHIS IS A REPLY TO A ZENDESK SUPPORT TICKET. Write a clear, polite, professional reply to the customer as a support agent would. Use plain text only: no Markdown, no headings, no tables, no code fences. Keep paragraphs short, start with a brief greeting and end with a brief sign-off. Do NOT mention chat, widgets, or "typing". If you cannot answer from the provided knowledge, say honestly that a member of the team will follow up instead of guessing.`;
     }
 
-    // When a procedure uses live chat or tickets, it decides what "talk to a human" does (e.g. business hours).
-    const procedureBuiltins = usesBuiltinActions(procedures);
-    const wantsHuman = !procedureBuiltins && humanHandoffEnabled && source !== 'zendesk' && /speak to human support|connect (me )?(to )?(a )?human|talk to (a )?(human|person|someone|agent|representative)|(human|real) (agent|person)|customer service rep|talk to (someone|somebody) real/i.test(userMsg);
-    if (wantsHuman && deferHandoff) return {answer:'',meta:{_humanRequested:true,_explicitHandoff:true}};
-    if (wantsHuman) {
-        try {
-            const { requestId } = await ensureHumanRequest(db, {
-                businessId, botName, ownerEmail, conversationId: convId, lastMessage: userMsg,
-            });
-            await notifyOwnerAndEmployees(db, ownerEmail, buildHumanRequestNotification(botName, userMsg))
-                .catch(e => console.error('[Human/FCM]', e.message));
-            // Outbound escalation: also open a Zendesk ticket when the owner connected Zendesk.
-            await Promise.race([
-                escalateToZendesk(db, { ownerEmail, businessId, botName, conversationId: convId, source, lastMessage: userMsg }),
-                new Promise(r => setTimeout(r, 7000)),
-            ]).catch(e => console.error('[Human/Zendesk]', e.message));
-            const reply = "I've let our team know you'd like to speak with a person — someone will join this chat shortly. Feel free to keep typing in the meantime and they'll see it as soon as they connect.";
-            await logChat(db, businessId, convId, userMsg, reply, false, false, { humanRequested: true, source });
-            return { answer: reply, meta: { _humanRequested: true, _requestId: requestId, _credits: {} } };
-        } catch (e) {
-            console.error('[HumanHandoff]', e.message);
-        }
+    if (humanHandoffEnabled && !procedureBuiltins && !userModeAccess && TICKET_CHANNELS.includes(source)) {
+        sysPrompt += ticketPrompt({ liveChat: deferHandoff && source !== 'telegram' });
+        Object.assign(ticketState, { on: true, ownerEmail, botName });
     }
 
+    // When a procedure uses live chat or tickets, it decides what "talk to a human" does (e.g. business hours).
+    const procedureBuiltins = usesBuiltinActions(procedures);
     {
         const _pinned = (files.length || image) ? null : findPinnedAnswer(pinnedQA, userMsg);
         if (_pinned) {
@@ -13558,6 +13683,7 @@ async function handleUpdateProfilePhoto(req, res) {
 
 async function logChat(db, businessId, convId, question, answer, isGenuineQuery, isLeadCaptured, opts = {}) {
     try {
+        answer = takeTicketMarkers(answer).text;
         const sentiment = computeSentiment(question);
         const fallback = opts.fallback !== undefined ? opts.fallback : detectFallback(answer);
         await db.collection('user_bots').doc(businessId).collection('chats').add({
@@ -13570,20 +13696,6 @@ async function logChat(db, businessId, convId, question, answer, isGenuineQuery,
             sentimentScore: sentiment.score,
             createdAt: new Date().toISOString(),
         });
-        if (fallback && !opts.humanRequested && !opts.creditBlocked && opts.source !== 'zendesk') {
-            const bs = await db.collection('user_bots').doc(businessId).get();
-            const bd = bs.exists ? bs.data() : null;
-            if (bd?.owner && bd.zendeskConfig?.escalationEnabled === true) {
-                await Promise.race([
-                    escalateToZendesk(db, {
-                        ownerEmail: bd.owner, businessId, botName: bd.displayName || bd.name || 'Assistant',
-                        conversationId: convId, source: opts.source || 'web', lastMessage: question,
-                        reason: "The AI agent could not resolve the customer's question.", onlyIfNew: true,
-                    }),
-                    new Promise(r => setTimeout(r, 7000)),
-                ]).catch(e => console.warn('[Chat/ZendeskEscalate]', e.message));
-            }
-        }
     } catch (e) { console.warn('[Chat] Log error:', e.message); }
 }
 
