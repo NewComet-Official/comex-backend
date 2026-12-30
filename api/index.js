@@ -676,13 +676,14 @@ async function countActiveAgents(db, ownerEmail) {
 
 async function countOccupiedSeats(db, companyUsername) {
     if (!companyUsername) return 0;
-    const snap = await db.collection('users').where('employeeOf', '==', companyUsername).get();
-    let n = 0;
-    snap.forEach(d => {
-        const status = d.data()?.employeeStatus || 'active';
-        if (status !== 'removed' && hasValidEmployeeLink(d.id, d.data())) n++;
-    });
-    return n;
+    const [users, rows] = await Promise.all([
+        db.collection('users').where('employeeOf', '==', companyUsername).get(),
+        db.collection('team_members').where('key', '==', companyUsername).get(),
+    ]);
+    const seats = new Set();
+    users.forEach(d => { if (d.data()?.employeeStatus !== 'removed' && hasValidEmployeeLink(d.id, d.data())) seats.add(d.id); });
+    rows.forEach(d => { const m = d.data(); if (m.status === 'removed') seats.delete(m.email); else seats.add(m.email); });
+    return seats.size;
 }
 
 function readCreditState(userData, limits) {
@@ -3426,7 +3427,7 @@ async function handleSiteIdentity(req, res) {
 
 const team = createTeam({
     getDb, requireAuth, verifyIdToken, resolveOwnerContext, signLink: signEmployeeLink,
-    companyKey: u => u ? companyKeyFrom(u) : '', limitsFor: resolvePlanLimits, countSeats: countOccupiedSeats,
+    companyKey: u => u ? companyKeyFrom(u) : '', limitsFor: resolvePlanLimits,
 });
 
 export default async function handler(req, res) {
@@ -3526,9 +3527,6 @@ export default async function handler(req, res) {
     if (path === '/api/company/capacity')                  return handleCompanyCapacity(req, res);
     if (path === '/api/company/search')                    return handleCompanySearch(req, res);
     if (path === '/api/company/employees/list')           return handleCompanyEmployeesList(req, res);
-    if (path === '/api/company/employees/remove')         return handleCompanyEmployeeRemove(req, res);
-    if (path === '/api/company/employees/disable')        return handleCompanyEmployeeDisable(req, res);
-    if (path === '/api/company/employees/delete')         return handleCompanyEmployeeDelete(req, res);
     if (path === '/api/helpdesk/web-state') return helpdesk.webState(req,res);
     if (/^\/api\/helpdesk\/(list|detail|update|reply)$/.test(path)) return helpdesk.handle(req,res,path.split('/').pop());
     if (path === '/api/human/list')            return handleHumanList(req, res);
@@ -7607,7 +7605,7 @@ async function handleAccountDeleteCascade(req, res) {
         const userSnap = await db.collection('users').doc(email).get();
         const companyUsername = userSnap.data()?.companyUsername;
         if (companyUsername) {
-            await deleteQueryBatch(db, db.collection('users').where('employeeOf', '==', companyUsername));
+            await team.dropWorkspace(db, email);
             await db.collection('companies').doc(companyUsername).delete().catch(() => {});
             await db.collection('company_secrets').doc(companyUsername).delete().catch(() => {});
         }
@@ -7622,6 +7620,7 @@ async function handleAccountDeleteCascade(req, res) {
             deleteQueryBatch(db, db.collection('meta_events').where('ownerEmail', '==', email)),
             db.collection('user_secrets').doc(email).delete().catch(() => {}),
         ]);
+        await deleteQueryBatch(db, db.collection('team_members').where('email', '==', email));
         await db.collection('users').doc(email).delete().catch(() => {});
 
         try {
@@ -13158,105 +13157,17 @@ async function handleCompanyEmployeesList(req, res) {
 // ════════════════════════════════════════════════════════════════════════════
 // POST /api/company/employees/remove
 // ════════════════════════════════════════════════════════════════════════════
-async function handleCompanyEmployeeRemove(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { companyUsername, employeeEmail, requestedBy } = req.body || {};
-    if (!companyUsername || !employeeEmail || !requestedBy)
-        return res.status(400).json({ success: false, message: 'Missing required fields.' });
 
-    const auth = await requireAuth(req, res, { matches: [requestedBy], ownerOnly: true });
-    if (!auth) return;
-
-    try {
-        const db = getDb();
-        await requireCompanyOwner(db, companyUsername, requestedBy);
-
-        // P0-10: clear employerOwnerEmail so the removed employee can no longer
-        // be treated as acting on behalf of the owner by resolveOwnerContext.
-        await db.collection('users').doc(employeeEmail).set({
-            employeeOf:         null,
-            employeeStatus:     'removed',
-            employerOwnerEmail: null,
-        }, { merge: true });
-
-        return res.json({ success: true, message: 'Employee removed from company. Their seat is now free.' });
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ success: false, message: err.message });
-        console.error('[Company/EmployeeRemove]', err.message);
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // POST /api/company/employees/disable
 // ════════════════════════════════════════════════════════════════════════════
-async function handleCompanyEmployeeDisable(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { companyUsername, employeeEmail, requestedBy, disable } = req.body || {};
-    if (!companyUsername || !employeeEmail || !requestedBy)
-        return res.status(400).json({ success: false, message: 'Missing required fields.' });
 
-    const auth = await requireAuth(req, res, { matches: [requestedBy], ownerOnly: true });
-    if (!auth) return;
-
-    try {
-        const db = getDb();
-        await requireCompanyOwner(db, companyUsername, requestedBy);
-
-        const isDisabling = disable !== false;
-        try {
-            const authAdmin  = getAuthAdmin();
-            const userRecord = await authAdmin.getUserByEmail(employeeEmail);
-            await authAdmin.updateUser(userRecord.uid, { disabled: isDisabling });
-        } catch (e) {
-            console.warn('[Company/EmployeeDisable] Auth admin update skipped:', e.message);
-        }
-
-        await db.collection('users').doc(employeeEmail).set({
-            employeeStatus: isDisabling ? 'disabled' : 'active',
-        }, { merge: true });
-
-        return res.json({ success: true, message: isDisabling ? 'Employee account disabled (still holds a seat).' : 'Employee account re-enabled.' });
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ success: false, message: err.message });
-        console.error('[Company/EmployeeDisable]', err.message);
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // POST /api/company/employees/delete
 // ════════════════════════════════════════════════════════════════════════════
-async function handleCompanyEmployeeDelete(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { companyUsername, employeeEmail, requestedBy } = req.body || {};
-    if (!companyUsername || !employeeEmail || !requestedBy)
-        return res.status(400).json({ success: false, message: 'Missing required fields.' });
 
-    const auth = await requireAuth(req, res, { matches: [requestedBy], ownerOnly: true });
-    if (!auth) return;
-
-    try {
-        const db = getDb();
-        await requireCompanyOwner(db, companyUsername, requestedBy);
-
-        try {
-            const authAdmin  = getAuthAdmin();
-            const userRecord = await authAdmin.getUserByEmail(employeeEmail);
-            await authAdmin.deleteUser(userRecord.uid);
-        } catch (e) {
-            console.warn('[Company/EmployeeDelete] Auth admin delete skipped:', e.message);
-        }
-
-        await db.collection('users').doc(employeeEmail).delete().catch(() => {});
-
-        return res.json({ success: true, message: 'Employee account permanently deleted. Their seat is now free.' });
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ success: false, message: err.message });
-        console.error('[Company/EmployeeDelete]', err.message);
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // HUMAN HANDOFF
