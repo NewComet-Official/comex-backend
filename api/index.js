@@ -5,6 +5,7 @@ import { createHelpdesk, publicAgentProfile, limitImages, isTicket } from '../li
 import { procedureInstructions, usesBuiltinActions, linkedActionIds, takeProcedureMarkers } from '../lib/procedures.js';
 import { createMcp } from '../lib/mcp.js';
 import { createWhop } from '../lib/whop.js';
+import { createTeam } from '../lib/roles.js';
 // resend, imapflow and nodemailer are loaded on demand (dynamic import) so they don't slow every cold start.
 
 // Vercel Function configuration. Hobby plan clamps to 10s; Pro allows up to 60s.
@@ -203,7 +204,7 @@ async function requireAuth(req, res, { matches = [], allowUnverified = false, ow
     if (matches.length || ownerOnly) {
         const normalized = matches.map(e => String(e || '').toLowerCase()).filter(Boolean);
         if (ownerOnly) {
-            if (!normalized.includes(user.email)) {
+            if (!normalized.includes(user.email) && !normalized.includes(req.teamAllowed)) {
                 res.status(403).json({ success: false, message: 'Only the account owner can do this.' });
                 return null;
             }
@@ -844,7 +845,7 @@ async function buildUsageSnapshot(db, requesterEmail) {
         },
         credits,
         features: buildFeatureSnapshot(limits),
-        canCreateAgent: !ctx.isEmployee && agentsUsed < limits.maxAgents,
+        canCreateAgent: (!ctx.isEmployee || (ctx.profile.teamPerms ? ctx.profile.teamPerms.includes('agent.edit') : true)) && agentsUsed < limits.maxAgents,
         botsDisabled: credits.exhausted && !limits.allowOverage,
         showCreditWarning: credits.warning || credits.exhausted,
     };
@@ -3311,7 +3312,9 @@ async function handleZapierData(req, res, path) {
     if (!grant) return res.status(401).json({ error: 'invalid_token' });
     if (!await zapierPlanOk(grant.email)) return res.status(403).json({ error: ZAPIER_PLAN_MESSAGE });
     const db = getDb();
-    const { ownerEmail: owner } = await resolveOwnerContext(db, grant.email);
+    const { ownerEmail: owner, isEmployee, profile } = await resolveOwnerContext(db, grant.email);
+        const need = /leads/.test(req.url) ? 'analytics.view' : /send-message/.test(req.url) ? 'helpdesk.manage' : /tickets/.test(req.url) ? 'helpdesk.view' : null;
+        if (isEmployee && need && profile.teamPerms && !profile.teamPerms.includes(need)) return res.status(403).json({ error: 'Your role does not allow this.' });
     const mine = async col => (await db.collection(col).where('owner', '==', owner).get()).docs;
     const newest = (rows, field) => rows.sort((a, b) => String(b[field]).localeCompare(String(a[field]))).slice(0, 100);
 
@@ -3395,7 +3398,7 @@ const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk
 const whop = createWhop({
     getDb, requireAuth, isRateLimited: isRateLimitedDistributed,
     sendEmail: m => sendResendEmailOrThrow({ from: process.env.RESEND_FROM_EMAIL || 'Mebor AI <noreply@meboragents.com>', ...m }),
-    notify: notifyOwnerAndEmployees, readRawBody: readSlackRawBody, verifySignature: verifyWhopSignature,
+    notify: (db, owner, n) => notifyOwnerAndEmployees(db, owner, n, 'whop'), readRawBody: readSlackRawBody, verifySignature: verifyWhopSignature,
     arrayUnion: (...v) => admin.firestore.FieldValue.arrayUnion(...v),
     canUseModel: key => AGENT_CAPABLE_MODELS.has(MODEL_REGISTRY[key] ? key : DEFAULT_MODEL_KEY),
 });
@@ -3421,11 +3424,18 @@ async function handleSiteIdentity(req, res) {
     }
 }
 
+const team = createTeam({
+    getDb, requireAuth, verifyIdToken, resolveOwnerContext, signLink: signEmployeeLink,
+    companyKey: u => u ? companyKeyFrom(u) : '', limitsFor: resolvePlanLimits, countSeats: countOccupiedSeats,
+});
+
 export default async function handler(req, res) {
     const path = req.url.split('?')[0].replace(/\/$/, '');
     if (path === '/api/mcp' || path.startsWith('/api/mcp/')) return handleMcp(req, res, path);
     cors(req, res, path);
     if (req.method === 'OPTIONS') return res.status(200).end();
+    if (!await team.gate(req, res, path)) return;
+    if (path.startsWith('/api/team/'))            return team.handle(req, res, path.slice('/api/team/'.length));
 
     // ── Public routes (no auth) ──
     if (path === '/api/chat/title')               return handleChatTitle(req, res);
@@ -3513,11 +3523,8 @@ export default async function handler(req, res) {
     if (path === '/api/company/check-username')           return handleCompanyCheckUsername(req, res);
     if (path === '/api/company/setup')                     return handleCompanySetup(req, res);
     if (path === '/api/company/rename')                    return handleCompanyRename(req, res);
-    if (path === '/api/company/join-code')                 return handleCompanyJoinCode(req, res);
-    if (path === '/api/company/join-code/regenerate')      return handleCompanyJoinCodeRegenerate(req, res);
     if (path === '/api/company/capacity')                  return handleCompanyCapacity(req, res);
     if (path === '/api/company/search')                    return handleCompanySearch(req, res);
-    if (path === '/api/employee/verify-and-connect')      return handleEmployeeVerifyAndConnect(req, res);
     if (path === '/api/company/employees/list')           return handleCompanyEmployeesList(req, res);
     if (path === '/api/company/employees/remove')         return handleCompanyEmployeeRemove(req, res);
     if (path === '/api/company/employees/disable')        return handleCompanyEmployeeDisable(req, res);
@@ -9036,6 +9043,10 @@ function extractEmailBody(raw) {
 // FCM — PUSH NOTIFICATION HELPERS
 // ════════════════════════════════════════════════════════════════════════════
 
+const FCM_FIELDS = { push: 'fcmPushTokens', email: 'fcmEmailTokens', whop: 'fcmWhopTokens' };
+const whopTokensOf = d => Array.isArray(d.fcmWhopTokens) ? d.fcmWhopTokens
+    : Array.isArray(d.fcmPushTokens) ? d.fcmPushTokens : Array.isArray(d.fcmTokens) ? d.fcmTokens : [];
+
 async function sendFCMToUser(ownerEmail, { title, body, url, tag, type }, purpose = 'push') {
     if (!ownerEmail) return { sent: 0, failed: 0 };
 
@@ -9058,6 +9069,8 @@ async function sendFCMToUser(ownerEmail, { title, body, url, tag, type }, purpos
 
     const tokens = purpose === 'email'
         ? (Array.isArray(userData.fcmEmailTokens) ? userData.fcmEmailTokens : [])
+        : purpose === 'whop' && Array.isArray(userData.fcmWhopTokens) ? userData.fcmWhopTokens
+        // Accounts that never touched the Whop toggle keep getting Whop alerts on their push devices.
         : (Array.isArray(userData.fcmPushTokens) ? userData.fcmPushTokens
             : (Array.isArray(userData.fcmTokens) ? userData.fcmTokens : []));
 
@@ -9114,6 +9127,8 @@ async function sendFCMToUser(ownerEmail, { title, body, url, tag, type }, purpos
         if (purpose === 'email') {
             const remaining = (userData.fcmEmailTokens || []).filter(t => !deadTokens.includes(t));
             await userRef.update({ fcmEmailTokens: remaining });
+        } else if (purpose === 'whop' && Array.isArray(userData.fcmWhopTokens)) {
+            await userRef.update({ fcmWhopTokens: userData.fcmWhopTokens.filter(t => !deadTokens.includes(t)) });
         } else {
             const remainingPush = (userData.fcmPushTokens || userData.fcmTokens || []).filter(t => !deadTokens.includes(t));
             const remainingLegacy = (userData.fcmTokens || []).filter(t => !deadTokens.includes(t));
@@ -9124,7 +9139,7 @@ async function sendFCMToUser(ownerEmail, { title, body, url, tag, type }, purpos
     return { sent: result.successCount, failed: result.failureCount };
 }
 
-async function notifyOwnerAndEmployees(db, ownerEmail, notification) {
+async function notifyOwnerAndEmployees(db, ownerEmail, notification, purpose = 'push') {
     if (!ownerEmail) return;
     const targets = [ownerEmail];
     try {
@@ -9139,7 +9154,7 @@ async function notifyOwnerAndEmployees(db, ownerEmail, notification) {
         }
     } catch (e) { console.warn('[NotifyOwnerAndEmployees]', e.message); }
 
-    await Promise.all(targets.map(email => sendFCMToUser(email, notification).catch(() => {})));
+    await Promise.all(targets.map(email => sendFCMToUser(email, notification, purpose).catch(() => {})));
 }
 
 function buildBookingNotification(appt) {
@@ -9371,8 +9386,8 @@ async function handleFCMRegisterToken(req, res) {
     if (!userEmail || !fcmToken)
         return res.status(400).json({ success: false, message: 'Missing userEmail or fcmToken.' });
 
-    if (!['push', 'email'].includes(purpose))
-        return res.status(400).json({ success: false, message: 'purpose must be "push" or "email".' });
+    if (!['push', 'email', 'whop'].includes(purpose))
+        return res.status(400).json({ success: false, message: 'purpose must be "push", "email" or "whop".' });
 
     const auth = await requireAuth(req, res, { matches: [userEmail] });
     if (!auth) return;
@@ -9386,16 +9401,20 @@ async function handleFCMRegisterToken(req, res) {
         const snap     = await userRef.get();
         const data     = snap.exists ? snap.data() : {};
 
-        const field          = purpose === 'email' ? 'fcmEmailTokens' : 'fcmPushTokens';
-        const existing       = Array.isArray(data[field]) ? data[field] : [];
+        const field          = FCM_FIELDS[purpose];
+        // First toggle of any kind: freeze the Whop list, so the two push toggles stay independent from now on.
+        const whopTokens     = whopTokensOf(data);
+        const existing       = purpose === 'whop' ? whopTokens : Array.isArray(data[field]) ? data[field] : [];
         const legacyExisting = Array.isArray(data.fcmTokens) ? data.fcmTokens : [];
 
         const newTokens = existing.includes(fcmToken) ? existing : [...existing, fcmToken];
         const newLegacy = legacyExisting.includes(fcmToken) ? legacyExisting : [...legacyExisting, fcmToken];
 
         await userRef.set({
+            fcmWhopTokens: whopTokens,
             [field]:  newTokens,
-            fcmTokens: newLegacy,
+            // Whop-only devices stay out of the legacy list, which booking alerts can fall back to.
+            ...(purpose === 'whop' ? {} : { fcmTokens: newLegacy }),
             notificationsEnabled: true,
             notificationsConnectedAt: new Date().toISOString(),
         }, { merge: true });
@@ -9412,8 +9431,8 @@ async function handleFCMRemoveToken(req, res) {
     const { userEmail, fcmToken, purpose = 'push' } = req.body || {};
     if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
 
-    if (!['push', 'email'].includes(purpose))
-        return res.status(400).json({ success: false, message: 'purpose must be "push" or "email".' });
+    if (!['push', 'email', 'whop'].includes(purpose))
+        return res.status(400).json({ success: false, message: 'purpose must be "push", "email" or "whop".' });
 
     const auth = await requireAuth(req, res, { matches: [userEmail] });
     if (!auth) return;
@@ -9425,15 +9444,21 @@ async function handleFCMRemoveToken(req, res) {
         if (!snap.exists) return res.json({ success: true });
 
         const data = snap.data();
-        const field = purpose === 'email' ? 'fcmEmailTokens' : 'fcmPushTokens';
-        const existing = Array.isArray(data[field]) ? data[field] : [];
+        const field = FCM_FIELDS[purpose];
+        const whopTokens = whopTokensOf(data);
+        const existing = purpose === 'whop' ? whopTokens : Array.isArray(data[field]) ? data[field] : [];
         const remaining = fcmToken ? existing.filter(t => t !== fcmToken) : [];
+        if (purpose === 'whop') {
+            await userRef.update({ fcmWhopTokens: remaining });
+            return res.json({ success: true, message: 'Notifications disconnected.', purpose });
+        }
 
         const emailTokens = purpose === 'email' ? remaining : (data.fcmEmailTokens || []);
         const pushTokens  = purpose === 'push'  ? remaining : (data.fcmPushTokens  || []);
         const legacy = [...new Set([...emailTokens, ...pushTokens])];
 
         await userRef.update({
+            fcmWhopTokens: whopTokens,
             [field]: remaining,
             fcmTokens: legacy,
         });
@@ -9450,8 +9475,8 @@ async function handleFCMTestNotification(req, res) {
     const { userEmail, purpose = 'push' } = req.body || {};
     if (!userEmail) return res.status(400).json({ success: false, message: 'Missing userEmail.' });
 
-    if (!['push', 'email'].includes(purpose))
-        return res.status(400).json({ success: false, message: 'purpose must be "push" or "email".' });
+    if (!['push', 'email', 'whop'].includes(purpose))
+        return res.status(400).json({ success: false, message: 'purpose must be "push", "email" or "whop".' });
 
     const auth = await requireAuth(req, res, { matches: [userEmail] });
     if (!auth) return;
@@ -9460,8 +9485,10 @@ async function handleFCMTestNotification(req, res) {
         if (await denyIfFeatureLocked(res, getDb(), userEmail, 'pushNotifications')) return;
 
         const result = await sendFCMToUser(userEmail, {
-            title: purpose === 'email' ? '✅ Email Alerts Connected!' : '✅ Notifications Connected!',
-            body:  purpose === 'email'
+            title: purpose === 'email' ? '✅ Email Alerts Connected!' : purpose === 'whop' ? '✅ Whop Alerts Connected!' : '✅ Notifications Connected!',
+            body:  purpose === 'whop'
+                ? 'This is a test alert from Mebor AI. You will receive one like this for Whop payments and membership changes.'
+                : purpose === 'email'
                 ? 'This is a test alert from Mebor AI. You will receive one like this for every email draft that needs approval.'
                 : 'This is a test alert from Mebor AI. You will receive one like this for every new appointment.',
             url:   '/?view=integrations',
@@ -13068,153 +13095,17 @@ async function handleCompanyRename(req, res) {
 // ════════════════════════════════════════════════════════════════════════════
 // GET /api/company/join-code
 // ════════════════════════════════════════════════════════════════════════════
-async function handleCompanyJoinCode(req, res) {
-    const { companyUsername, requestedBy } = req.query;
-    if (!companyUsername || !requestedBy)
-        return res.status(400).json({ success: false, message: 'Missing companyUsername or requestedBy.' });
 
-    const auth = await requireAuth(req, res, { matches: [requestedBy], ownerOnly: true });
-    if (!auth) return;
-
-    try {
-        const db = getDb();
-        const { key, secret } = await requireCompanyOwner(db, companyUsername, requestedBy);
-        const { code, expiresAt } = await ensureValidJoinCode(db, key, secret);
-
-        const ownerSnap = await db.collection('users').doc(requestedBy).get();
-        const limits = resolvePlanLimits(ownerSnap.exists ? ownerSnap.data() : {});
-        const seatsUsed = await countOccupiedSeats(db, key);
-
-        return res.json({
-            success: true,
-            joinCode: code,
-            expiresAt,
-            seats: {
-                used: seatsUsed,
-                limit: limits.maxSeats,
-                remaining: Math.max(0, limits.maxSeats - seatsUsed),
-                full: seatsUsed >= limits.maxSeats,
-            },
-            plan: { tier: limits.tier, label: limits.label },
-        });
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ success: false, message: err.message });
-        console.error('[Company/JoinCode]', err.message);
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // POST /api/company/join-code/regenerate
 // ════════════════════════════════════════════════════════════════════════════
-async function handleCompanyJoinCodeRegenerate(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { companyUsername, requestedBy } = req.body || {};
-    if (!companyUsername || !requestedBy)
-        return res.status(400).json({ success: false, message: 'Missing companyUsername or requestedBy.' });
 
-    const auth = await requireAuth(req, res, { matches: [requestedBy], ownerOnly: true });
-    if (!auth) return;
-
-    try {
-        const db = getDb();
-        const { key } = await requireCompanyOwner(db, companyUsername, requestedBy);
-        const now = Date.now();
-        const code = generateJoinCode();
-        const expiresAt = new Date(now + JOIN_CODE_TTL_MS).toISOString();
-        await db.collection('company_secrets').doc(key).set({
-            joinCode: code, joinCodeCreatedAt: new Date(now).toISOString(), joinCodeExpiresAt: expiresAt,
-        }, { merge: true });
-        return res.json({ success: true, joinCode: code, expiresAt });
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ success: false, message: err.message });
-        console.error('[Company/JoinCodeRegenerate]', err.message);
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // POST /api/employee/verify-and-connect
 // ════════════════════════════════════════════════════════════════════════════
-async function handleEmployeeVerifyAndConnect(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ success: false });
-    const { companyUsername, joinCode, employeeEmail, logoBase64 } = req.body || {};
-    if (!companyUsername || !joinCode || !employeeEmail)
-        return res.status(400).json({ success: false, message: 'Missing companyUsername, joinCode, or employeeEmail.' });
 
-    const auth = await requireAuth(req, res, { matches: [employeeEmail] });
-    if (!auth) return;
-
-    try {
-        const db  = getDb();
-        const key = companyKeyFrom(companyUsername);
-
-        const attemptKey = `join:${key}:${req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown'}`;
-        if (await isRateLimitedDistributed(db, attemptKey, 10, 15 * 60 * 1000)) {
-            return res.status(429).json({ success: false, message: 'Too many attempts. Please try again later.' });
-        }
-
-        const [companySnap, secretSnap] = await Promise.all([
-            db.collection('companies').doc(key).get(),
-            db.collection('company_secrets').doc(key).get(),
-        ]);
-        if (!companySnap.exists || !secretSnap.exists)
-            return res.status(404).json({ success: false, message: 'Company not found.' });
-
-        const secret = secretSnap.data();
-
-        const employeeSnap = await db.collection('users').doc(employeeEmail).get();
-        const employeeProfile = employeeSnap.exists ? employeeSnap.data() : {};
-        const isRejoin = employeeProfile.employeeOf === key && (employeeProfile.employeeStatus || 'active') !== 'removed';
-
-        if (!isRejoin) {
-            const ownerSnap = secret.ownerEmail ? await db.collection('users').doc(secret.ownerEmail).get() : null;
-            const limits = resolvePlanLimits(ownerSnap?.exists ? ownerSnap.data() : {});
-            const seatsUsed = await countOccupiedSeats(db, key);
-            if (seatsUsed >= limits.maxSeats) {
-                return res.status(403).json({
-                    success: false,
-                    limitReached: 'seats',
-                    message: `This company's ${limits.label} plan is full (${seatsUsed}/${limits.maxSeats} team members). Ask the owner to upgrade or free up a seat.`,
-                    seats: { used: seatsUsed, limit: limits.maxSeats },
-                });
-            }
-        }
-
-        const submitted = String(joinCode).trim().toUpperCase();
-        const expiresAt = secret.joinCodeExpiresAt ? new Date(secret.joinCodeExpiresAt).getTime() : 0;
-
-        if (!secret.joinCode || submitted !== secret.joinCode) {
-            return res.status(401).json({ success: false, message: 'Incorrect join code.' });
-        }
-        if (expiresAt <= Date.now()) {
-            return res.status(401).json({ success: false, message: 'This join code has expired. Ask the company owner for a fresh one.' });
-        }
-
-        const now = Date.now();
-        await db.collection('company_secrets').doc(key).set({
-            joinCode: generateJoinCode(),
-            joinCodeCreatedAt: new Date(now).toISOString(),
-            joinCodeExpiresAt: new Date(now + JOIN_CODE_TTL_MS).toISOString(),
-        }, { merge: true });
-
-        await db.collection('users').doc(employeeEmail).set({
-            accountType:     'employee',
-            employeeOf:      key,
-            employeeStatus:  'active',
-            pendingSetup:    false,
-            connectedAt:     new Date().toISOString(),
-            employerOwnerEmail: secret.ownerEmail,
-            employeeLinkSig: signEmployeeLink(employeeEmail, secret.ownerEmail, key),
-            ...(logoBase64 ? { logoBase64 } : {}),
-        }, { merge: true });
-
-        return res.json({ success: true, companyDisplayUsername: companySnap.data().displayUsername || `@${key}` });
-    } catch (err) {
-        console.error('[Employee/VerifyConnect]', err.message);
-        return res.status(500).json({ success: false, message: err.message });
-    }
-}
 
 // ════════════════════════════════════════════════════════════════════════════
 // GET /api/company/employees/list
