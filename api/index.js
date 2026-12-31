@@ -311,6 +311,9 @@ const FEATURE_CATALOG = {
     telegramAgent:      { label: 'Telegram Channel',                        plans: ['free', 'team', 'teamplus', 'enterprise'] },
     slackAgent:         { label: 'Slack Channel',                           plans: ['team', 'teamplus', 'enterprise'] },
     zendeskAgent:       { label: 'Zendesk Channel (tickets, escalation, approvals)', plans: ['team', 'teamplus', 'enterprise'] },
+    zohoCrm:            { label: 'Zoho CRM (lead sync)',                    plans: ['team', 'teamplus', 'enterprise'] },
+    whop:               { label: 'Whop',                                     plans: ['teamplus', 'enterprise'] },
+    helpdeskInbox:      { label: 'Helpdesk & Inbox',                         plans: ['teamplus', 'enterprise'] },
     metaAgent:          { label: 'Meta Channels (WhatsApp, Instagram & Messenger)', plans: ['teamplus', 'enterprise'] },
     firebaseDatabase:   { label: 'Firebase Live Database Source',           plans: ['teamplus', 'enterprise'] },
     supabaseDatabase:   { label: 'Supabase Live Database Source',           plans: ['teamplus', 'enterprise'] },
@@ -439,6 +442,12 @@ async function checkFeatureForEmail(db, email, featureKey) {
     const limits = resolvePlanLimits(ctx.ownerProfile);
     return { allowed: !!limits.features[featureKey], ctx, limits };
 }
+
+// True when the workspace's plan includes the feature.
+async function planAllows(email, featureKey) {
+    return !!email && (await checkFeatureForEmail(getDb(), email, featureKey)).allowed;
+}
+const helpdeskAllowed = owner => planAllows(owner, 'helpdeskInbox');
 
 async function denyIfFeatureLocked(res, db, email, featureKey) {
     const access = await checkFeatureForEmail(db, email, featureKey);
@@ -2995,6 +3004,214 @@ function toolCalculate({ expression }) {
     } catch { return { success: false, error: 'Could not evaluate that expression.' }; }
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// ZOHO CRM — every captured lead is added to the owner's Zoho CRM Leads module.
+//   user_secrets/{owner}.integrations.zoho_crm → { connected, accountsServer, apiDomain,
+//   accessTokenEnc, refreshTokenEnc, accessTokenExpiresAt, lastSyncAt, lastSyncError }
+// Env: ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_REDIRECT_URI (optional).
+// ════════════════════════════════════════════════════════════════════════════
+const ZOHO_SCOPE = 'ZohoCRM.modules.leads.CREATE';
+// The callback tells us which data center to send our client secret to, so only accept Zoho's own hosts.
+const ZOHO_ACCOUNTS_HOSTS = new Set([
+    'accounts.zoho.com', 'accounts.zoho.eu', 'accounts.zoho.in', 'accounts.zoho.com.au', 'accounts.zoho.jp',
+    'accounts.zoho.com.cn', 'accounts.zohocloud.ca', 'accounts.zoho.sa', 'accounts.zoho.ae', 'accounts.zoho.uk',
+]);
+const ZOHO_API_HOST_RE = /^www\.zohoapis\.(com|eu|in|com\.au|jp|com\.cn|ca|sa|ae|uk)$/;
+
+function zohoRedirectUri(req) {
+    return process.env.ZOHO_REDIRECT_URI || `https://${req.headers.host}/api/oauth/zoho/callback`;
+}
+
+function zohoOrigin(value, isAllowedHost) {
+    try {
+        const u = new URL(String(value));
+        return u.protocol === 'https:' && !u.port && isAllowedHost(u.hostname) ? u.origin : null;
+    } catch { return null; }
+}
+
+async function zohoTokenRequest(accountsServer, params) {
+    const r = await fetch(`${accountsServer}/oauth/v2/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+            client_id: process.env.ZOHO_CLIENT_ID,
+            client_secret: process.env.ZOHO_CLIENT_SECRET,
+            ...params,
+        }).toString(),
+        signal: AbortSignal.timeout(8000),
+    });
+    const data = await r.json().catch(() => ({}));
+    // Zoho reports OAuth failures in the body, sometimes with HTTP 200.
+    if (!r.ok || data.error || !data.access_token) {
+        const e = new Error(data.error || `Zoho token request failed (${r.status})`);
+        e.code = data.error || 'token_exchange_failed';
+        throw e;
+    }
+    return data;
+}
+
+const zohoTokenPatch = t => ({
+    accessTokenEnc: encryptCredential(t.access_token),
+    accessTokenExpiresAt: Date.now() + Number(t.expires_in || 3600) * 1000,
+});
+
+async function getZohoAccess(db, ownerEmail, zoho, { force = false } = {}) {
+    if (!force && Number(zoho.accessTokenExpiresAt || 0) - Date.now() > 120000) return decryptCredential(zoho.accessTokenEnc);
+    // Zoho refresh tokens don't rotate, so concurrent refreshes don't need a lock.
+    const t = await zohoTokenRequest(zoho.accountsServer, {
+        grant_type: 'refresh_token', refresh_token: decryptCredential(zoho.refreshTokenEnc),
+    });
+    await setUserSecrets(db, ownerEmail, { integrations: { zoho_crm: zohoTokenPatch(t) } });
+    return t.access_token;
+}
+
+function zohoLeadRecord(lead) {
+    const contact = String(lead.contactInfo || '').trim();
+    const email = contact.match(/[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+/)?.[0] || '';
+    const phone = !email ? (contact.match(/\+?\d[\d\s().-]{5,}\d/)?.[0] || '') : '';
+    const name = String(lead.customerName || '').trim();
+    const parts = /^(visitor|guest)?$/i.test(name) ? [] : name.split(/\s+/);
+    const last = parts.length ? parts.pop() : 'Website visitor';
+    return {
+        Last_Name: last.slice(0, 80),
+        ...(parts.length ? { First_Name: parts.join(' ').slice(0, 40) } : {}),
+        // Zoho's standard Leads layout asks for a company, which chats rarely collect.
+        Company: 'Not provided',
+        ...(email ? { Email: email.slice(0, 100) } : {}),
+        ...(phone ? { Phone: phone.slice(0, 30) } : {}),
+        Description: [
+            lead.note, `Contact: ${contact}`, `Agent: ${lead.botName || ''}`, `Channel: ${lead.source || 'web'}`,
+        ].filter(Boolean).join('\n').slice(0, 2000),
+    };
+}
+
+// Best effort: a CRM problem must never break a chat or a form submission.
+async function zohoPushLead(db, ownerEmail, lead) {
+    if (!ownerEmail) return;
+    try {
+        const zoho = (await getUserSecrets(db, ownerEmail))?.integrations?.zoho_crm;
+        if (!zoho?.connected) return;
+        if (!(await checkFeatureForEmail(db, ownerEmail, 'zohoCrm')).allowed) return;
+
+        const send = async token => fetch(`${zoho.apiDomain}/crm/v8/Leads`, {
+            method: 'POST',
+            headers: { Authorization: `Zoho-oauthtoken ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ data: [zohoLeadRecord(lead)] }),
+            signal: AbortSignal.timeout(8000),
+        });
+        let r = await send(await getZohoAccess(db, ownerEmail, zoho));
+        if (r.status === 401) r = await send(await getZohoAccess(db, ownerEmail, zoho, { force: true }));
+        const data = await r.json().catch(() => ({}));
+        const row = data?.data?.[0];
+        // DUPLICATE_DATA means the lead is already there.
+        if (!r.ok && row?.code !== 'DUPLICATE_DATA') throw new Error(row?.message || data?.message || `Zoho API error (${r.status})`);
+        if (r.ok && row?.status === 'error' && row.code !== 'DUPLICATE_DATA') throw new Error(row.message || row.code);
+        await setUserSecrets(db, ownerEmail, { integrations: { zoho_crm: { lastSyncAt: new Date().toISOString(), lastSyncError: null } } });
+    } catch (e) {
+        console.error('[Zoho/Lead]', e.message);
+        await setUserSecrets(db, ownerEmail, { integrations: { zoho_crm: { lastSyncError: String(e.message).slice(0, 200) } } }).catch(() => {});
+    }
+}
+
+// GET /api/oauth/zoho?email=…&origin=…&ticket=…
+async function handleZohoOAuth(req, res) {
+    let { email, origin } = req.query;
+    if (!email) return res.status(400).send('Missing email.');
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
+    if (await gateOAuthFeature(req, res, email, origin, 'zohoCrm')) return;
+    if (!process.env.ZOHO_CLIENT_ID || !process.env.ZOHO_CLIENT_SECRET) return res.status(500).send('Missing ZOHO_CLIENT_ID or ZOHO_CLIENT_SECRET env var.');
+
+    const url = new URL('https://accounts.zoho.com/oauth/v2/auth');
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('client_id', process.env.ZOHO_CLIENT_ID);
+    url.searchParams.set('scope', ZOHO_SCOPE);
+    url.searchParams.set('redirect_uri', zohoRedirectUri(req));
+    url.searchParams.set('access_type', 'offline'); // returns a refresh token
+    url.searchParams.set('prompt', 'consent');
+    url.searchParams.set('state', signOAuthState({ email, origin: origin || null, kind: 'zoho_callback' }));
+    return res.redirect(302, url.toString());
+}
+
+// GET /api/oauth/zoho/callback
+async function handleZohoOAuthCallback(req, res) {
+    const { code, state, error } = req.query;
+    const parsed = verifyOAuthState(state);
+    if (!parsed || parsed.kind !== 'zoho_callback') return res.status(400).send('Invalid state parameter.');
+    const { email, origin } = parsed;
+    const back = (key, value) => {
+        const url = new URL(buildAppUrl(req, origin));
+        url.searchParams.set(key, value);
+        return res.redirect(302, url.toString());
+    };
+    if (error || !code) return back('zoho_error', 'access_denied');
+    if (await gateOAuthFeature(req, res, email, origin, 'zohoCrm')) return;
+
+    const accountsServer = zohoOrigin(req.query['accounts-server'] || 'https://accounts.zoho.com', h => ZOHO_ACCOUNTS_HOSTS.has(h));
+    if (!accountsServer) return back('zoho_error', 'unsupported_region');
+    try {
+        const tokens = await zohoTokenRequest(accountsServer, {
+            grant_type: 'authorization_code', code: String(code), redirect_uri: zohoRedirectUri(req),
+        });
+        const apiDomain = zohoOrigin(tokens.api_domain, h => ZOHO_API_HOST_RE.test(h));
+        if (!apiDomain || !tokens.refresh_token) return back('zoho_error', 'token_exchange_failed');
+
+        const db = getDb();
+        await setUserSecrets(db, email, { integrations: { zoho_crm: {
+            connected: true, accountsServer, apiDomain,
+            ...zohoTokenPatch(tokens),
+            refreshTokenEnc: encryptCredential(tokens.refresh_token),
+            connectedAt: new Date().toISOString(), lastSyncAt: null, lastSyncError: null,
+        } } });
+        await db.collection('users').doc(email).set({ integrations: { zoho_crm: publicIntegrationFlag(true) } }, { merge: true });
+        return back('zoho_connected', '1');
+    } catch (e) {
+        console.error('[Zoho/OAuth/Callback]', e.message);
+        return back('zoho_error', 'token_exchange_failed');
+    }
+}
+
+// GET /api/zoho/status?ownerEmail=…
+async function handleZohoStatus(req, res) {
+    if (req.method !== 'GET') return res.status(405).json({ success: false });
+    const ownerEmail = String(req.query?.ownerEmail || '').trim().toLowerCase();
+    if (!ownerEmail) return res.status(400).json({ success: false, message: 'ownerEmail is required.' });
+    if (!await requireAuth(req, res, { matches: [ownerEmail] })) return;
+    try {
+        const zoho = (await getUserSecrets(getDb(), ownerEmail))?.integrations?.zoho_crm;
+        const connected = !!zoho?.connected;
+        return res.json({
+            success: true, connected,
+            lastSyncAt: connected ? (zoho.lastSyncAt || null) : null,
+            lastSyncError: connected ? (zoho.lastSyncError || null) : null,
+        });
+    } catch (e) {
+        console.error('[Zoho/Status]', e.message);
+        return res.status(500).json({ success: false, message: 'Could not check the Zoho CRM connection.' });
+    }
+}
+
+// POST /api/zoho/disconnect { ownerEmail }
+async function handleZohoDisconnect(req, res) {
+    if (req.method !== 'POST') return res.status(405).json({ success: false });
+    const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+    if (!ownerEmail) return res.status(400).json({ success: false, message: 'Missing ownerEmail.' });
+    if (!await requireAuth(req, res, { matches: [ownerEmail], ownerOnly: true })) return;
+    try {
+        const db = getDb();
+        const zoho = (await getUserSecrets(db, ownerEmail))?.integrations?.zoho_crm;
+        if (zoho?.refreshTokenEnc) {
+            await fetch(`${zoho.accountsServer}/oauth/v2/token/revoke?token=${encodeURIComponent(decryptCredential(zoho.refreshTokenEnc))}`,
+                { method: 'POST', signal: AbortSignal.timeout(8000) }).catch(e => console.warn('[Zoho/Revoke]', e.message));
+        }
+        await setUserSecrets(db, ownerEmail, { integrations: { zoho_crm: null } });
+        await db.collection('users').doc(ownerEmail).set({ integrations: { zoho_crm: publicIntegrationFlag(false) } }, { merge: true });
+        return res.json({ success: true, message: 'Zoho CRM disconnected.' });
+    } catch (e) {
+        console.error('[Zoho/Disconnect]', e.message);
+        return res.status(500).json({ success: false, message: 'Could not disconnect Zoho CRM.' });
+    }
+}
+
 async function toolCaptureLead(ctx, { name, contact, note }) {
     if (!contact) return { success: false, error: 'Missing contact info.' };
     try {
@@ -3005,6 +3222,7 @@ async function toolCaptureLead(ctx, { name, contact, note }) {
             source: ctx.source || 'web', createdAt: new Date().toISOString(),
         };
         await ctx.db.collection('leads').add(lead);
+        await zohoPushLead(ctx.db, ctx.ownerEmail, lead);
         if (ctx.ownerEmail) {
             sendFCMToUser(ctx.ownerEmail, {
                 title: '🎯 New Lead Captured',
@@ -3394,9 +3612,10 @@ async function handleZapier(req, res, path) {
     }
 }
 
-const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText, sendChannel: sendHelpdeskReply }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
+const handleMcp = createMcp({ buildUsageSnapshot, deploy: handleDeploy, helpdesk: createHelpdesk({ getDb, allowed: helpdeskAllowed, verifyIdToken: async r => r.mcpUser, resolveOwnerContext, ensureHumanRequest, sendMetaText, sendChannel: sendHelpdeskReply }), getDb, cors, verifyIdToken, resolveOwnerContext, resolvePlanLimits, generateBotReply, logChat, ensureKnowledgeIndex, ragRetrieve, ragAssembleContext, isRateLimitedDistributed });
 
 const whop = createWhop({
+    allowed: owner => planAllows(owner, 'whop'),
     getDb, requireAuth, isRateLimited: isRateLimitedDistributed,
     sendEmail: m => sendResendEmailOrThrow({ from: process.env.RESEND_FROM_EMAIL || 'Mebor AI <noreply@meboragents.com>', ...m }),
     notify: (db, owner, n) => notifyOwnerAndEmployees(db, owner, n, 'whop'), readRawBody: readSlackRawBody, verifySignature: verifyWhopSignature,
@@ -3558,6 +3777,12 @@ export default async function handler(req, res) {
     if (path === '/api/zendesk/escalate')      return handleZendeskEscalate(req, res);
     if (path === '/api/oauth/zendesk')         return handleZendeskOAuth(req, res);
     if (path === '/api/oauth/zendesk/callback') return handleZendeskOAuthCallback(req, res);
+
+    // ── Zoho CRM routes ──
+    if (path === '/api/zoho/status')           return handleZohoStatus(req, res);
+    if (path === '/api/zoho/disconnect')       return handleZohoDisconnect(req, res);
+    if (path === '/api/oauth/zoho')            return handleZohoOAuth(req, res);
+    if (path === '/api/oauth/zoho/callback')   return handleZohoOAuthCallback(req, res);
 
     // ── Meta (WhatsApp / Instagram / Messenger) routes ──
     if (path === '/api/meta/status')           return handleMetaStatus(req, res);
@@ -3752,9 +3977,9 @@ async function handleMetaOAuth(req, res) {
     // Meta connect is enabled by default. Set META_ENABLED=false on Vercel to switch it off.
     if (process.env.META_ENABLED === 'false')
         return res.status(503).send('Meta (WhatsApp, Instagram & Messenger) is temporarily unavailable.');
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'metaAgent')) return;
 
     const appId = process.env.META_APP_ID;
@@ -4447,10 +4672,10 @@ function slackOAuthPopupResult(req, res, origin, ok, message) {
 
 // GET /api/oauth/slack?email=…&origin=…[&ticket=…]
 async function handleSlackOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'slackAgent')) return;
 
     const clientId    = process.env.SLACK_CLIENT_ID;
@@ -5647,10 +5872,10 @@ ${error ? `<div class="e">${zdEscapeHtml(error)}</div>` : ''}
 
 // GET /api/oauth/zendesk?email=…&subdomain=…&origin=…[&ticket=…]
 async function handleZendeskOAuth(req, res) {
-    const { email, origin, ticket } = req.query;
+    let { email, origin, ticket } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'zendeskAgent')) return;
 
     const clientId = process.env.ZENDESK_CLIENT_ID;
@@ -6178,6 +6403,7 @@ async function handleWidgetSubmit(req, res) {
                 createdAt: nowISO,
             };
             await db.collection('leads').add(lead);
+            await zohoPushLead(db, ownerEmail, lead);
             if (ownerEmail) {
                 sendFCMToUser(ownerEmail, {
                     title: '🎯 New Widget Lead Captured',
@@ -8854,7 +9080,7 @@ async function processQueuedEmail(db, queueId, item, startedAt) {
         const _emailSys = sysPrompt + webContext + (PERSONALITY_PROMPTS[_emailPersonality] || '') + INJECTION_GUARD + _emailSuffix
             + buildGroundingBlock(bot.modelKey || DEFAULT_MODEL_KEY);
         const _emailModelKey = bot.modelKey || DEFAULT_MODEL_KEY;
-        const _emailTickets = bot.behaviorConfig?.allowHumanHandoff !== false;
+        const _emailTickets = bot.behaviorConfig?.allowHumanHandoff !== false && await helpdeskAllowed(bot.owner).catch(() => false);
         const _emailAsk = _emailSys + (_emailTickets ? ticketPrompt({ email: true }) : '');
         const _session = await helpdesk.incoming(db, {
             businessId: item.businessId, source: 'email', conversationId: String(item.fromEmail).toLowerCase(), userMsg: item.bodyText,
@@ -10074,7 +10300,7 @@ async function sendHelpdeskReply(t, owner, text) {
     if (!cfg?.connected || !t.route?.to) throw new Error('The email inbox is not connected.');
     return sendEmailViaSMTP(cfg, decryptCredential(cfg.passwordEnc), { to: t.route.to, subject: `Re: ${t.route.subject}`, text, botName: t.botName });
 }
-const helpdesk = createHelpdesk({ getDb, verifyIdToken, resolveOwnerContext, ensureHumanRequest, sendMetaText, titleTicket, sendChannel: sendHelpdeskReply });
+const helpdesk = createHelpdesk({ getDb, allowed: helpdeskAllowed, verifyIdToken, resolveOwnerContext, ensureHumanRequest, sendMetaText, titleTicket, sendChannel: sendHelpdeskReply });
 async function notifyHelpdeskHandoff(db, session, explicit) {
     const s=session.state, lastMessage=s.handoffReason || s.lastMessage;
     await notifyOwnerAndEmployees(db,s.owner,buildHumanRequestNotification(s.botName,lastMessage))
@@ -10357,6 +10583,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         .slice(-12);
 
     let sysPrompt  = 'You are a helpful, friendly customer service assistant.';
+    let zendeskEscalation = false;
     let ownerEmail = '', botName = 'Assistant';
     let modelKey   = DEFAULT_MODEL_KEY;
     let subAgents  = [];
@@ -10382,6 +10609,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         subAgents  = Array.isArray(b.subAgents) ? b.subAgents.filter(a => a?.id && a?.systemPrompt) : [];
         agentActionsList = Array.isArray(b.agentActions) ? b.agentActions.filter(a => a?.name && a?.url) : [];
         behaviorConfig = Object.assign(behaviorConfig, b.behaviorConfig || {});
+        zendeskEscalation = !!b.zendeskConfig?.escalationEnabled;
         pinnedQA    = Array.isArray(b.pinnedQA) ? b.pinnedQA : [];
         procedures = Array.isArray(b.procedures) ? b.procedures : [];
         personality = typeof b.personality === 'string' ? b.personality : 'default';
@@ -10472,7 +10700,9 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         if (!calendlySlotsAccount) sysPrompt += `\n\n- Appointment booking is DISABLED for this agent. If a user asks to book an appointment, politely let them know booking isn't available here and offer to help another way.`;
     }
 
-    const humanHandoffEnabled = behaviorConfig.allowHumanHandoff !== false;
+    // Without Helpdesk & Inbox there is no live queue, so only offer a handoff if it can reach Zendesk.
+    const liveHelpdesk = await helpdeskAllowed(ownerEmail).catch(() => false);
+    const humanHandoffEnabled = behaviorConfig.allowHumanHandoff !== false && (liveHelpdesk || zendeskEscalation);
     sysPrompt += humanHandoffEnabled
         ? ''
         : `\n\n- Human agent handoff is DISABLED for this agent. If the user asks to speak with a human, a real person, or a live agent, politely explain that live handoff isn't available here right now, and offer to keep helping them yourself.`;
@@ -10827,8 +11057,9 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     const runProcedureActions = async (text) => {
         if (!procedureBuiltins) return { answer: text, meta: {}, log: {} };
         const found = takeProcedureMarkers(text);
-        const liveChat = found.liveChat && humanHandoffEnabled;
-        const { ticket } = found;
+        const liveChat = found.liveChat && humanHandoffEnabled && liveHelpdesk;
+        // Zendesk-only workspaces turn a live chat request into a ticket.
+        const ticket = found.ticket || (found.liveChat && humanHandoffEnabled && !liveHelpdesk ? { summary: userMsg } : null);
         const answer = found.text
             || (liveChat ? "I'm connecting you with our team now." : ticket ? "I've passed this to our team so they can follow up." : text ? "Sorry, I couldn't do that here." : '');
         // Zendesk conversations are already tickets.
@@ -11431,15 +11662,26 @@ async function handleReportSubmit(req, res) {
 // matches the ?email= query param. We accept either a Bearer token in the
 // Authorization header OR a short-lived signed "oauth_ticket" query param
 // obtained from an authenticated call.
+// Returns the workspace owner the connection belongs to, or false after replying.
+// A teammate connects for the workspace, and only with the integrations permission.
 async function requireOAuthStarter(req, res, email) {
+    const wanted = String(email || '').toLowerCase();
     const auth = await verifyIdToken(req);
-    if (auth && auth.email === String(email || '').toLowerCase()) return true;
-    // Ticket path: /api/oauth/ticket (not implemented here) would mint these.
-    const ticket = req.query?.ticket;
-    if (ticket) {
-        const parsed = verifyOAuthState(ticket);
-        if (parsed && parsed.email === String(email || '').toLowerCase() && parsed.kind === 'oauth_start') {
-            return true;
+    let actor = auth?.email ? String(auth.email).toLowerCase() : null;
+    // Ticket path: minted by /api/oauth/ticket, used because a page redirect carries no auth header.
+    if (!actor && req.query?.ticket) {
+        const parsed = verifyOAuthState(req.query.ticket);
+        if (parsed?.kind === 'oauth_start') actor = String(parsed.email || '').toLowerCase();
+    }
+    if (actor) {
+        const ctx = await resolveOwnerContext(getDb(), actor);
+        const owner = String(ctx.ownerEmail).toLowerCase();
+        if (wanted === actor || wanted === owner) {
+            if (ctx.isEmployee && !ctx.profile.teamPerms?.includes('integrations.manage')) {
+                res.status(403).send('Your role does not allow this. Ask the workspace owner.');
+                return false;
+            }
+            return owner;
         }
     }
     res.status(401).send('Sign in to connect this integration.');
@@ -11566,10 +11808,10 @@ async function calendlyApi(accessToken, path, { method = 'GET', params, body } =
 }
 
 async function handleCalendlyOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'googleCalendar')) return;
 
     const clientId = process.env.CALENDLY_CLIENT_ID;
@@ -11969,9 +12211,9 @@ async function createCalcomBooking(db, ownerEmail, account, { start, name, email
 }
 
 async function handleCalcomOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'googleCalendar')) return;
     if (!process.env.CALCOM_CLIENT_ID) return res.status(500).send('Missing CALCOM_CLIENT_ID env var.');
 
@@ -12121,10 +12363,10 @@ function firebaseOAuthRedirect(req) {
 }
 
 async function handleFirebaseProjectOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'firebaseDatabase')) return;
 
     const { clientId } = firebaseOAuthCreds();
@@ -12216,10 +12458,10 @@ async function handleFirebaseProjectCallback(req, res) {
 // SUPABASE OAUTH
 // ════════════════════════════════════════════════════════════════════════════
 async function handleSupabaseOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'supabaseDatabase')) return;
 
     const clientId    = process.env.SUPABASE_CLIENT_ID;
@@ -12298,10 +12540,10 @@ async function handleSupabaseCallback(req, res) {
 // FIGMA OAUTH
 // ════════════════════════════════════════════════════════════════════════════
 async function handleFigmaOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'figmaDesign')) return;
 
     const clientId    = process.env.FIGMA_CLIENT_ID;
@@ -12385,10 +12627,10 @@ function base64url(buffer) {
 }
 
 async function handleCanvaOAuth(req, res) {
-    const { email, origin } = req.query;
+    let { email, origin } = req.query;
     if (!email) return res.status(400).send('Missing email.');
 
-    if (!(await requireOAuthStarter(req, res, email))) return;
+    if (!(email = await requireOAuthStarter(req, res, email))) return;
     if (await gateOAuthFeature(req, res, email, origin, 'canvaDesign')) return;
 
     const clientId    = process.env.CANVA_CLIENT_ID;
@@ -13295,6 +13537,7 @@ async function handleHumanList(req, res) {
 
     try {
         const db = getDb();
+        if (await denyIfFeatureLocked(res, db, ownerEmail, 'helpdeskInbox')) return;
         const snap = await db.collection('human_requests')
             .where('ownerEmail', '==', ownerEmail)
             .where('status', 'in', ['pending', 'active'])
