@@ -3457,6 +3457,7 @@ async function copilotMemory(db, owner) {
 }
 
 async function executeAnyTool(name, args, ctx) {
+    if (name.startsWith('cp_') && !ctx.copilot) return { success: false, error: 'Not available.' };
     switch (name) {
         case 'web_search':   return toolWebSearch(args);
         case 'read_page':    return toolReadPage(args);
@@ -3531,7 +3532,7 @@ async function runAgentLoop({ modelKey, sysPrompt, history, userMsg, tools, ctx,
         const choice = await callLLM({
             modelKey, messages, extraTools: tools, enableBookingTool: false,
             toolChoice: forceFinal ? 'none' : undefined,
-            maxTokens: ctx.copilot ? 4000 : undefined,
+            maxTokens: ctx.copilot ? 5000 : undefined,
             temperature: LLM_CHAT_TEMPERATURE,
         });
         const calls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
@@ -10951,6 +10952,8 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
         }
     }
 
+    // Owner's per-chat model choice. Applied before charging so credits match the model used.
+    if (copilot?.model && AGENT_CAPABLE_MODELS.has(copilot.model) && !(isPremiumModel(copilot.model) && planLimits.tier === 'free')) modelKey = copilot.model;
     const creditCost = creditsForReply({ modelKey, source, fileCount: files.length + (image ? 1 : 0) });
     const creditState = await consumeCredits(db, ownerEmail, creditCost, { businessId });
     if (!creditState.allowed) {
@@ -11298,7 +11301,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
     const _builtinDefs = buildBuiltinToolDefs(toolsConfig);
     const _whopDefs = whopConn ? whop.toolsFor(whopConn, whopIdentity) : [];
     const _loopBuiltins = toolsConfig.agentLoop || procedureLoop ? _builtinDefs : [];
-    const _cpDefs = copilot ? copilotToolDefs(copilot.tools) : [];
+    const _cpDefs = copilot && !copilot.modelOnly ? copilotToolDefs(copilot.tools) : [];
     const _agentEligible = _cpDefs.length && AGENT_CAPABLE_MODELS.has(modelKey) ? true : (!!toolsConfig.agentLoop || procedureLoop || !!whopConn)
         && AGENT_CAPABLE_MODELS.has(modelKey)
         && !isBookingConversation
@@ -11308,7 +11311,7 @@ async function generateBotReplyCore({ db, businessId, userMsg, history = [], con
             const loop = await runAgentLoop({
                 modelKey, sysPrompt: _cpDefs.length ? sysPrompt + COPILOT_PROMPT + `\nNow: ${new Date().toISOString()}. User time zone: ${timezone}.\nSaved memory: ${JSON.stringify(copilot.memory || [])}` : sysPrompt, history: safeHistory, userMsg: llmUserMsg,
                 tools: [..._loopBuiltins.filter(d => !(_cpDefs.length && d.function.name === 'send_email') && !_cpDefs.some(c => c.function.name === d.function.name)), ...agentActionToolDefs, ..._whopDefs, ..._cpDefs],
-                ctx: { db, businessId, botName, ownerEmail, convId, source, agentActionsList, whop: whopConn, whopIdentity, whopSeen, userMsg, realConversation: !!conversationId, copilot },
+                ctx: { db, businessId, botName, ownerEmail, convId, source, agentActionsList, whop: whopConn, whopIdentity, whopSeen, userMsg, realConversation: !!conversationId, copilot: copilot?.modelOnly ? null : copilot },
                 onStatus,
             });
             let finalAnswer = await recoverWeakReply({
@@ -11695,13 +11698,20 @@ async function handleChat(req, res) {
             try { await copilotDeliver(db, bot, req.body.copilotSend, req); return res.json({ success: true }); }
             catch (e) { return res.status(400).json({ success: false, message: e.message }); }
         }
+        // Owner and teammates (already past the Co-Pilot access check) get the models the owner's plan allows.
+        if (req.body.copilotModels) {
+            const tier = resolvePlanLimits((await db.collection('users').doc(bot.owner).get()).data() || {}).tier;
+            const models = [...AGENT_CAPABLE_MODELS].filter(k => MODEL_REGISTRY[k] && !(isPremiumModel(k) && tier === 'free')).map(k => ({ key: k, label: MODEL_REGISTRY[k].label }));
+            return res.json({ success: true, models });
+        }
+        if (!isOwner && req.body.copilot?.model) copilot = { modelOnly: true, model: String(req.body.copilot.model), tools: [], pending: [] };
         if (isOwner && req.body.copilotInbox) {
             const d = await db.collection('copilot_inbox').where('owner', '==', me.email).limit(20).get();
             const items = d.docs.map(x => x.data()).sort((a, b) => a.createdAt - b.createdAt);
             await Promise.all(d.docs.map(x => x.ref.delete()));
             return res.json({ success: true, items });
         }
-        if (isOwner && Array.isArray(req.body.copilot?.tools)) copilot = { tools: req.body.copilot.tools, push: req.body.copilot.push !== false, pending: [], owner: me.email, memory: await copilotMemory(db, me.email) };
+        if (isOwner && Array.isArray(req.body.copilot?.tools)) copilot = { tools: req.body.copilot.tools, push: req.body.copilot.push !== false, model: String(req.body.copilot.model || ''), pending: [], owner: me.email, memory: await copilotMemory(db, me.email) };
     }
     const attachments = userMode ? req.body?.attachments : [];
     // The customer's browser time zone (IANA name), used to show Calendly times in their own zone.
